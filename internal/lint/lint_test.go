@@ -1,6 +1,7 @@
 package lint
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -115,60 +116,64 @@ func TestLinter_CheckGreedyPatterns_NegativePriority(t *testing.T) {
 	}
 }
 
-func TestLinter_CheckRegexPerformance_MultipleWildcard(t *testing.T) {
-	cfg := &config.Config{
-		Rules: []config.Rule{
-			{
-				ID:       "slow-regex",
-				Match:    config.Match{Type: config.MatchTypeRegex, Pattern: ".*foo.*bar.*"},
-				Redirect: config.Redirect{Status: 301, To: "http://example.com"},
-			},
-		},
+// lintYAML lints rules the way they reach the linter in production.
+func lintYAML(t *testing.T, rules string) *Result {
+	t.Helper()
+	cfg, err := config.ParseBytes([]byte("rules:\n" + rules))
+	if err != nil {
+		t.Fatal(err)
 	}
+	return New(cfg).Lint()
+}
 
-	// Need to validate to compile the regex
-	_ = cfg.Validate()
-
-	linter := New(cfg)
-	result := linter.Lint()
-
-	warnings := result.Warnings()
-	found := false
-	for _, w := range warnings {
-		if w.RuleID == "slow-regex" && w.Message == "Multiple '.*' in pattern can cause exponential backtracking" {
-			found = true
+// Lint errors block a sync, so correct rules must not cause any.
+func TestLinter_NoFalseErrors(t *testing.T) {
+	for name, rules := range map[string]string{
+		"nested quantifiers are fine in Go": `
+- {id: a, match: {type: regex, pattern: "^/(a+)+$"}, redirect: {to: https://example.com/}}`,
+		"catch-all to a page with its own rule": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}}
+- {id: home, match: {type: exact, path: /home}, redirect: {to: https://example.com/}}`,
+		"other host": `
+- {id: a, match: {type: exact, host: a.example, path: /x}, redirect: {to: /y}}
+- {id: b, match: {type: exact, host: b.example, path: /y}, redirect: {to: /x}}`,
+		"prefix ends at a path boundary": `
+- {id: a, match: {type: prefix, path: /old}, redirect: {to: /older, preserve_path: true}}`,
+	} {
+		if errs := lintYAML(t, rules).Errors(); len(errs) > 0 {
+			t.Errorf("%s: %+v", name, errs)
 		}
-	}
-	if !found {
-		t.Error("Expected warning for multiple .* in pattern")
 	}
 }
 
-func TestLinter_CheckRegexPerformance_NestedQuantifiers(t *testing.T) {
-	cfg := &config.Config{
-		Rules: []config.Rule{
-			{
-				ID:       "nested",
-				Match:    config.Match{Type: config.MatchTypeRegex, Pattern: "(a+)+"},
-				Redirect: config.Redirect{Status: 301, To: "http://example.com"},
-			},
-		},
-	}
-
-	_ = cfg.Validate()
-
-	linter := New(cfg)
-	result := linter.Lint()
-
-	errors := result.Errors()
-	found := false
-	for _, e := range errors {
-		if e.RuleID == "nested" && e.Message == "Nested quantifiers can cause catastrophic backtracking" {
-			found = true
+func TestLinter_LoopsWithPrecedence(t *testing.T) {
+	for name, rules := range map[string]string{
+		"to itself": `
+- {id: a, match: {type: exact, path: /x}, redirect: {to: /x}}`,
+		"catch-all to a page without a rule": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}}`,
+		"higher priority hides the way out": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}, priority: 10}
+- {id: home, match: {type: exact, path: /home}, redirect: {to: https://example.com/}}`,
+	} {
+		if errs := lintYAML(t, rules).Errors(); len(errs) != 1 {
+			t.Errorf("%s: errors %+v", name, errs)
 		}
 	}
-	if !found {
-		t.Error("Expected error for nested quantifiers")
+}
+
+func TestLinter_UnreachableFollowsPrecedence(t *testing.T) {
+	const rules = `
+- {id: p, match: {type: prefix, path: /x}, redirect: {to: https://example.com/p}, priority: %d}
+- {id: e, match: {type: exact, path: /x/y}, redirect: {to: https://example.com/e}}`
+	for priority, want := range map[int]bool{0: false, 10: true} {
+		got := false
+		for _, w := range lintYAML(t, fmt.Sprintf(rules, priority)).Warnings() {
+			got = got || strings.Contains(w.Message, "unreachable")
+		}
+		if got != want {
+			t.Errorf("priority %d: unreachable = %v, want %v", priority, got, want)
+		}
 	}
 }
 

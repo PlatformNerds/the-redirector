@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/router"
 )
 
 // Severity indicates the severity of an issue.
@@ -156,6 +157,9 @@ func (l *Linter) checkOverlappingPatterns() []Issue {
 
 // detectOverlap checks if two rules may match the same paths.
 func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
+	if !hostsOverlap(r1, r2) {
+		return ""
+	}
 	// Exact matches don't overlap unless identical
 	if r1.Match.Type == config.MatchTypeExact && r2.Match.Type == config.MatchTypeExact {
 		if r1.Match.Path == r2.Match.Path {
@@ -166,22 +170,22 @@ func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
 
 	// Prefix overlaps
 	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypePrefix {
-		if strings.HasPrefix(r1.Match.Path, r2.Match.Path) {
+		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' is contained in '%s'", r2.Match.Path, r1.Match.Path)
 		}
-		if strings.HasPrefix(r2.Match.Path, r1.Match.Path) {
+		if config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' is contained in '%s'", r1.Match.Path, r2.Match.Path)
 		}
 	}
 
 	// Prefix vs exact
 	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypeExact {
-		if strings.HasPrefix(r2.Match.Path, r1.Match.Path) {
+		if config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' matches exact path '%s'", r1.Match.Path, r2.Match.Path)
 		}
 	}
 	if r2.Match.Type == config.MatchTypePrefix && r1.Match.Type == config.MatchTypeExact {
-		if strings.HasPrefix(r1.Match.Path, r2.Match.Path) {
+		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' matches exact path '%s'", r2.Match.Path, r1.Match.Path)
 		}
 	}
@@ -195,6 +199,11 @@ func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
 	}
 
 	return ""
+}
+
+// hostsOverlap reports whether some host is served by both rules.
+func hostsOverlap(r1, r2 config.Rule) bool {
+	return r1.Match.Host == "" || r2.Match.Host == "" || strings.EqualFold(r1.Match.Host, r2.Match.Host)
 }
 
 // checkGreedyPatterns finds overly greedy patterns.
@@ -240,7 +249,8 @@ func (l *Linter) checkGreedyPatterns() []Issue {
 	return issues
 }
 
-// checkRegexPerformance analyzes regex patterns for performance issues.
+// checkRegexPerformance analyzes regex patterns. Go's regexp runs in linear
+// time, so there is no catastrophic backtracking to look for.
 func (l *Linter) checkRegexPerformance() []Issue {
 	var issues []Issue
 
@@ -250,27 +260,6 @@ func (l *Linter) checkRegexPerformance() []Issue {
 		}
 
 		pattern := rule.Match.Pattern
-
-		// Check for multiple .* (exponential backtracking)
-		if strings.Count(pattern, ".*") >= 2 {
-			issues = append(issues, Issue{
-				Severity:   SeverityWarning,
-				RuleID:     rule.ID,
-				Message:    "Multiple '.*' in pattern can cause exponential backtracking",
-				Suggestion: "Use non-greedy '.*?' or be more specific with character classes",
-			})
-		}
-
-		// Check for nested quantifiers (catastrophic backtracking)
-		nestedQuantifier := regexp.MustCompile(`\([^)]*[+*][^)]*\)[+*]`)
-		if nestedQuantifier.MatchString(pattern) {
-			issues = append(issues, Issue{
-				Severity:   SeverityError,
-				RuleID:     rule.ID,
-				Message:    "Nested quantifiers can cause catastrophic backtracking",
-				Suggestion: "Restructure the pattern to avoid nested repetition",
-			})
-		}
 
 		// Check for unanchored patterns
 		if !strings.HasPrefix(pattern, "^") && !strings.HasPrefix(pattern, "/") {
@@ -330,7 +319,8 @@ func (l *Linter) checkUnreachableRules() []Issue {
 		// Check if this rule shadows any later exact matches
 		for j := i + 1; j < len(sortedRules); j++ {
 			later := sortedRules[j]
-			if later.Match.Type != config.MatchTypeExact {
+			// At equal priority the router prefers exact matches.
+			if later.Match.Type != config.MatchTypeExact || later.Priority == rule.Priority || !hostsOverlap(rule, later) {
 				continue
 			}
 
@@ -351,21 +341,7 @@ func (l *Linter) checkUnreachableRules() []Issue {
 
 // wouldMatch checks if a rule would match a given path.
 func (l *Linter) wouldMatch(rule config.Rule, path string) bool {
-	switch rule.Match.Type {
-	case config.MatchTypePrefix:
-		return strings.HasPrefix(path, rule.Match.Path)
-	case config.MatchTypeGlob:
-		// Simple glob check for /**
-		if strings.HasSuffix(rule.Match.Pattern, "/**") {
-			prefix := strings.TrimSuffix(rule.Match.Pattern, "/**")
-			return strings.HasPrefix(path, prefix)
-		}
-	case config.MatchTypeRegex:
-		if re := rule.CompiledRegex(); re != nil {
-			return re.MatchString(path)
-		}
-	}
-	return false
+	return l.pathMatchesRule(path, rule)
 }
 
 // checkMissingDefaults finds rules that might benefit from defaults.
@@ -485,30 +461,41 @@ func (l *Linter) extractDestinationPath(dest string, localHosts map[string]bool)
 	return ""
 }
 
-// buildRedirectGraph creates an adjacency list mapping each rule index to
-// the indices of rules that would match the redirect destination.
+// buildRedirectGraph maps each rule index to the index of the rule that the
+// router picks for its destination. Destinations with captures depend on the
+// request; checkRegexGlobCycles covers them with samples.
 func (l *Linter) buildRedirectGraph(rules []config.Rule, localHosts map[string]bool) map[int][]int {
 	adj := make(map[int][]int)
+	routes, err := router.New(l.cfg.Rules)
+	if err != nil {
+		return adj
+	}
+	index := make(map[string]int, len(rules))
+	for i, rule := range rules {
+		index[rule.ID] = i
+	}
 
 	for i, rule := range rules {
 		dest := rule.Redirect.GetLocation()
 		destPath := l.extractDestinationPath(dest, localHosts)
-		if destPath == "" {
+		if destPath == "" || strings.Contains(dest, "$") {
 			continue
 		}
-
-		// Find which rules would match this destination path
-		for j, target := range rules {
-			if i == j {
-				continue // Self-loops handled separately in checkPrefixSelfLoops
-			}
-
-			if l.pathMatchesRule(destPath, target) {
-				adj[i] = append(adj[i], j)
-			}
+		destPath, _, _ = strings.Cut(destPath, "?")
+		host := rule.Match.Host // a relative destination stays on the host
+		if u, err := url.Parse(dest); err == nil && u.Host != "" {
+			host = u.Hostname()
 		}
+		target, _ := routes.Match(host, destPath)
+		if target == nil {
+			continue
+		}
+		j, isRedirect := index[target.ID]
+		if !isRedirect || (i == j && rule.Redirect.PreservePath) {
+			continue // checkPrefixSelfLoops reports the latter
+		}
+		adj[i] = append(adj[i], j)
 	}
-
 	return adj
 }
 
@@ -518,36 +505,11 @@ func (l *Linter) pathMatchesRule(path string, rule config.Rule) bool {
 	case config.MatchTypeExact:
 		return path == rule.Match.Path
 	case config.MatchTypePrefix:
-		return strings.HasPrefix(path, rule.Match.Path)
-	case config.MatchTypeRegex:
-		if re := rule.CompiledRegex(); re != nil {
+		return config.PrefixMatches(rule.Match.Path, path)
+	case config.MatchTypeRegex, config.MatchTypeGlob:
+		if re := rule.CompiledRegex(); re != nil { // compiled by validation
 			return re.MatchString(path)
 		}
-		// Try compiling the pattern for lint-time checking
-		re, err := regexp.Compile(rule.Match.Pattern)
-		if err != nil {
-			return false
-		}
-		return re.MatchString(path)
-	case config.MatchTypeGlob:
-		return l.globMatchesPath(rule.Match.Pattern, path)
-	}
-	return false
-}
-
-// globMatchesPath does a simple glob match for lint purposes.
-func (l *Linter) globMatchesPath(pattern, path string) bool {
-	// Handle common glob patterns
-	if pattern == "/**" || pattern == "/*" {
-		return true
-	}
-	if strings.HasSuffix(pattern, "/**") {
-		prefix := strings.TrimSuffix(pattern, "/**")
-		return strings.HasPrefix(path, prefix)
-	}
-	if strings.HasSuffix(pattern, "/*") {
-		prefix := strings.TrimSuffix(pattern, "/*")
-		return strings.HasPrefix(path, prefix+"/")
 	}
 	return false
 }
@@ -664,7 +626,7 @@ func (l *Linter) checkPrefixSelfLoops(rules []config.Rule, localHosts map[string
 		// destination path starts with (or equals) the match prefix.
 		// Example: match "/old/" with PreservePath, redirect to "/old/new/"
 		// Request for /old/foo → /old/new/foo → /old/new/new/foo → ...
-		if strings.HasPrefix(destPath, rule.Match.Path) {
+		if config.PrefixMatches(rule.Match.Path, destPath) {
 			issues = append(issues, Issue{
 				Severity: SeverityError,
 				RuleID:   rule.ID,
@@ -1024,6 +986,10 @@ func (m *MultiSourceLinter) checkCrossSourceConflicts() []MultiSourceConflict {
 
 // detectCrossSourceOverlap checks if two rules from different sources may conflict.
 func detectCrossSourceOverlap(r1, r2 config.Rule) string {
+	if !hostsOverlap(r1, r2) {
+		return ""
+	}
+
 	// Get paths
 	path1 := r1.Match.Path
 	if path1 == "" {
@@ -1041,33 +1007,31 @@ func detectCrossSourceOverlap(r1, r2 config.Rule) string {
 
 	// Prefix overlaps
 	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypePrefix {
-		if strings.HasPrefix(r1.Match.Path, r2.Match.Path) || strings.HasPrefix(r2.Match.Path, r1.Match.Path) {
+		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) || config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
 			return fmt.Sprintf("Prefix rules overlap: '%s' and '%s' may match the same paths", r1.Match.Path, r2.Match.Path)
 		}
 	}
 
 	// Prefix vs exact
 	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypeExact {
-		if strings.HasPrefix(r2.Match.Path, r1.Match.Path) {
+		if config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' would match exact path '%s'", r1.Match.Path, r2.Match.Path)
 		}
 	}
 	if r2.Match.Type == config.MatchTypePrefix && r1.Match.Type == config.MatchTypeExact {
-		if strings.HasPrefix(r1.Match.Path, r2.Match.Path) {
+		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) {
 			return fmt.Sprintf("Prefix '%s' would match exact path '%s'", r2.Match.Path, r1.Match.Path)
 		}
 	}
 
-	// Glob catch-all can overlap with anything
+	// Glob catch-all can overlap with anything below it
 	if r1.Match.Type == config.MatchTypeGlob && strings.Contains(r1.Match.Pattern, "**") {
-		pattern := strings.TrimSuffix(r1.Match.Pattern, "/**")
-		if strings.HasPrefix(path2, pattern) {
+		if base := strings.TrimSuffix(r1.Match.Pattern, "/**"); base == "" || config.PrefixMatches(base, path2) {
 			return fmt.Sprintf("Glob '%s' may catch paths meant for '%s'", r1.Match.Pattern, path2)
 		}
 	}
 	if r2.Match.Type == config.MatchTypeGlob && strings.Contains(r2.Match.Pattern, "**") {
-		pattern := strings.TrimSuffix(r2.Match.Pattern, "/**")
-		if strings.HasPrefix(path1, pattern) {
+		if base := strings.TrimSuffix(r2.Match.Pattern, "/**"); base == "" || config.PrefixMatches(base, path1) {
 			return fmt.Sprintf("Glob '%s' may catch paths meant for '%s'", r2.Match.Pattern, path1)
 		}
 	}
