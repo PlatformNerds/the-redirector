@@ -34,6 +34,7 @@ type token struct {
 
 var (
 	schemeRegex  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
+	percentRegex = regexp.MustCompile(`%([0-9A-Fa-f]{2})?`)
 	captureRegex = regexp.MustCompile(`\$(?:\$|\{(\w+)\}|(\w+))`)
 )
 
@@ -58,6 +59,14 @@ func parseDestination(to string, re *regexp.Regexp) (*destination, error) {
 
 	scheme := schemeRegex.FindString(rest)
 	path := rest[len(scheme):]
+	switch strings.ToLower(scheme) {
+	case "http:", "https:":
+		if !strings.HasPrefix(path, "//") {
+			return nil, fmt.Errorf("destination %q has no host", to)
+		}
+	case "javascript:", "data:", "vbscript:":
+		return nil, fmt.Errorf("destination %q: scheme %s is not allowed", to, scheme)
+	}
 	switch {
 	case strings.HasPrefix(path, "//"):
 		authority, p, found := strings.Cut(path[2:], "/")
@@ -107,13 +116,13 @@ func tokenize(s string, re *regexp.Regexp) ([]token, error) {
 		return nil, nil
 	}
 	if re == nil {
-		return []token{{lit: escapeLiteral(s)}}, nil
+		return []token{{lit: escapeTemplate(s)}}, nil
 	}
 	var out []token
 	pos := 0
 	for _, m := range captureRegex.FindAllStringSubmatchIndex(s, -1) {
 		if m[0] > pos {
-			out = append(out, token{lit: escapeLiteral(s[pos:m[0]])})
+			out = append(out, token{lit: escapeTemplate(s[pos:m[0]])})
 		}
 		pos = m[1]
 		name := ""
@@ -136,7 +145,7 @@ func tokenize(s string, re *regexp.Regexp) ([]token, error) {
 		out = append(out, token{group: group})
 	}
 	if pos < len(s) {
-		out = append(out, token{lit: escapeLiteral(s[pos:])})
+		out = append(out, token{lit: escapeTemplate(s[pos:])})
 	}
 	return out, nil
 }
@@ -153,6 +162,17 @@ func escapeLiteral(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// escapeTemplate is escapeLiteral for text of the configuration, in which a
+// "%" that does not start an escape is meant literally.
+func escapeTemplate(s string) string {
+	return escapeLiteral(percentRegex.ReplaceAllStringFunc(s, func(m string) string {
+		if m == "%" {
+			return "%25"
+		}
+		return m
+	}))
 }
 
 func escapePath(s string) string { return (&url.URL{Path: s}).EscapedPath() }

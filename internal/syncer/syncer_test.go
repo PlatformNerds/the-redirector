@@ -313,7 +313,7 @@ func TestPush(t *testing.T) {
 func TestOutputFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rules.yaml")
 	cfg := twoSources(func(c *Config) { c.Output.File = &FileOutput{Path: path, Mode: 0o600} })
-	source := rules(`- {id: a, match: {type: exact, path: /a}, redirect: {to: "https://example.com/${HOME}"}}` + "\n")
+	source := rules(`- {id: a, match: {type: exact, path: /a}, redirect: {to: "https://example.com/", body: "${HOME}"}}` + "\n")
 	s := build(t, cfg, source, rules(rule("b", "exact", "/b")))
 	if err := s.Sync(context.Background()); err != nil {
 		t.Fatal(err)
@@ -326,8 +326,8 @@ func TestOutputFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if to := got.Rules[1].Redirect.To; !strings.Contains(to, "${HOME}") {
-		t.Errorf("remote text was expanded: %s", to)
+	if body := got.Rules[1].Redirect.Body; body != "${HOME}" {
+		t.Errorf("remote text was expanded: %s", body)
 	}
 
 	if err := s.Sync(context.Background()); err != nil {

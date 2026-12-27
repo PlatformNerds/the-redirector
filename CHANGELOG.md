@@ -115,7 +115,20 @@ settings changed.
 | `/status` and `/metrics` on the webhook port | On `127.0.0.1:8083`; see `monitoring` |
 | Pushing without auth on the redirector | Enable `auth` there, with a key that has `write` |
 | Short commit SHA | Full SHA |
-| `${VAR}` in fetched rules | Not expanded |
+| `${VAR}` in fetched rules | Error, also with a default. See below |
+
+Variables are only expanded in local files. A remote source is not trusted with the
+environment of the process, which holds secrets. A rule with `${VAR}` or
+`${VAR:-default}` from GitHub, S3 or another remote source, or pushed to the API, is now
+an error, and that source keeps its last good version. Use one of these instead:
+
+- Write the value into the rule.
+- Fill in the values when you publish the file, for example with
+  `envsubst '$BASE_URL' < rules.tmpl.yaml > rules.yaml` in CI. `envsubst` does not know
+  `${VAR:-default}`.
+- Put these rules into a local file, which `redirector-sync` reads with a `file` source.
+
+Names of capture groups, as in `${name}` for `(?P<name>...)`, are not affected.
 
 **Helm chart**
 

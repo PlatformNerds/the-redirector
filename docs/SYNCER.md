@@ -66,7 +66,8 @@ accounts.
   in `/status`. This includes regex and glob rules that could match other paths, so they
   must start with a fixed part, such as `^/promo/`.
 - Only rules are taken from the sources. Server, auth and other settings in them are
-  ignored, and `${VAR}` in them is not expanded.
+  ignored. `${VAR}` in a rule from a remote source is an error; only `file` sources
+  expand it.
 - A source that fails, does not answer within its `timeout`, or has lint errors is
   replaced by its last good version, and the other teams' updates continue. If there is
   no good version since `redirector-sync` started, the sync fails, so that no team's

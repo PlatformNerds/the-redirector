@@ -190,9 +190,9 @@ tokens for other services.
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
 | Type | string | `type` | `"exact"` | Match type: `exact`, `prefix`, `regex`, `glob` |
-| Path | string | `path` | `""` | Path to match (for `exact`/`prefix`) |
+| Path | string | `path` | `""` | Path to match (for `exact`/`prefix`). Starts with `/` |
 | Pattern | string | `pattern` | `""` | Pattern to match (for `regex`/`glob`) |
-| Host | string | `host` | `""` | Hostname to match, without port (see the host allowlist in [RULE_TYPES.md](RULE_TYPES.md)) |
+| Host | string | `host` | `""` | Hostname to match, without wildcards. A port is ignored (see the host allowlist in [RULE_TYPES.md](RULE_TYPES.md)) |
 
 #### Redirect / Response (`rules[].redirect`)
 

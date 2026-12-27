@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog"
 	"golang.org/x/net/http/httpguts"
@@ -339,10 +340,17 @@ func (r *Rule) validate() error {
 		}
 	}
 
+	if h := r.Match.Host; h != "" && (NormalizeHost(h) == "" || strings.ContainsAny(h, "/*$?#@") || strings.ContainsFunc(h, unicode.IsSpace)) {
+		return fmt.Errorf("match.host: %q is not a host name; wildcards, schemes and paths are not supported", h)
+	}
+
 	switch r.Match.Type {
 	case MatchTypeExact, MatchTypePrefix:
 		if r.Match.Path == "" {
 			return fmt.Errorf("path is required for %s match", r.Match.Type)
+		}
+		if r.Match.Path[0] != '/' {
+			return fmt.Errorf(`path %q must start with "/"; it would never match (a host goes in match.host)`, r.Match.Path)
 		}
 	case MatchTypeRegex, MatchTypeGlob:
 		if r.Match.Pattern == "" {

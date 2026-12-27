@@ -171,7 +171,7 @@ func TestEnvExpansion_UnsetIsAnError(t *testing.T) {
 
 func TestParseBytes_NeverExpandsEnvironment(t *testing.T) {
 	t.Setenv("FAKE_TOKEN", "s3cr3t")
-	cfg, err := ParseBytes([]byte(`rules: [{id: a, match: {path: /a}, redirect: {to: "https://x.example/?t=${FAKE_TOKEN}&u=$FAKE_TOKEN"}}]`))
+	cfg, err := ParseBytes([]byte(`rules: [{id: a, match: {path: /a}, redirect: {to: "https://x.example/?t=$FAKE_TOKEN", body: "${FAKE_TOKEN}"}}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestParseBytes_NeverExpandsEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(loc, "s3cr3t") || strings.Contains(cfg.Rules[0].Redirect.To, "s3cr3t") {
+	if strings.Contains(loc, "s3cr3t") || cfg.Rules[0].Redirect.Body != "${FAKE_TOKEN}" {
 		t.Fatalf("remote config expanded a local secret: %q", loc)
 	}
 }
@@ -188,7 +188,7 @@ func TestParseBytes_NeverExpandsEnvironment(t *testing.T) {
 // redirector later loads it as a local file.
 func TestMarshalRules_RoundTripStaysInert(t *testing.T) {
 	t.Setenv("FAKE_TOKEN", "s3cr3t")
-	cfg, err := ParseBytes([]byte(`{expand_env: true, auth: {enabled: false}, defaults: {status_code: 302, preserve_query: true, headers: {X-D: d}}, rules: [{id: a, match: {path: /a}, redirect: {to: "https://x.example/?t=${FAKE_TOKEN}"}}]}`))
+	cfg, err := ParseBytes([]byte(`{expand_env: true, auth: {enabled: false}, defaults: {status_code: 302, preserve_query: true, headers: {X-D: d}}, rules: [{id: a, match: {path: /a}, redirect: {to: "https://x.example/", body: "${FAKE_TOKEN}"}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +204,8 @@ func TestMarshalRules_RoundTripStaysInert(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := got.Rules[0].Redirect
-	if strings.Contains(r.To, "s3cr3t") {
-		t.Fatalf("secret expanded on load: %q", r.To)
+	if r.Body != "${FAKE_TOKEN}" {
+		t.Fatalf("secret expanded on load: %q", r.Body)
 	}
 	if r.Status != 302 || r.PreserveQuery == nil || !*r.PreserveQuery || r.Headers["X-D"] != "d" {
 		t.Errorf("source defaults lost: %+v", r)
@@ -361,5 +361,59 @@ func TestLoadDirectory_FollowsLinks(t *testing.T) {
 	symlink(t, "nowhere", d, "dangling.yaml")
 	if _, err := LoadDirectory(d); err == nil {
 		t.Error("a missing file was ignored")
+	}
+}
+
+func TestValidate_Sources(t *testing.T) {
+	for match, want := range map[string]string{
+		"path: old":                                    `must start with "/"`,
+		"type: prefix, path: old/":                     `must start with "/"`,
+		"path: 'https://old.example/x'":                `must start with "/"`,
+		"host: 'https://old.example', path: /x":        "match.host",
+		"host: 'old.example/x', path: /x":              "match.host",
+		"host: '*.old.example', path: /x":              "match.host",
+		"host: 'old example', path: /x":                "match.host",
+		"host: ':80', path: /x":                        "match.host",
+		"host: 'Old.example.:8080', path: /x":          "",
+		"host: '[::1]:8080', path: /x":                 "",
+		"host: old_name, type: glob, pattern: '*.php'": "",
+	} {
+		_, err := ParseBytes([]byte("rules: [{id: a, match: {" + match + "}, redirect: {to: https://example.com/}}]"))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: %v", match, err)
+		}
+	}
+	for rule, want := range map[string]string{
+		"https://old.example/x -> https://example.com/": "without http",
+		"old.example:8080/x -> https://example.com/":    `must start with "/"`,
+		"old.example -> https://example.com/":           `must start with "/"`,
+		"old.example:/x -> https://example.com/":        "",
+		"old.example:^/x/(.*) -> https://example.com/":  "",
+	} {
+		_, err := ParseBytes([]byte("rules: ['" + rule + "']"))
+		_, csvErr := parseCSV(strings.NewReader(strings.Replace(rule, " -> ", ",", 1)))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: %v", rule, err)
+		}
+		if want == "without http" && csvErr == nil {
+			t.Errorf("CSV accepts %s", rule)
+		}
+	}
+}
+
+func TestParseBytes_ExplainsVariables(t *testing.T) {
+	for rule, ok := range map[string]bool{
+		"match: {path: /a}, redirect: {to: '${BASE:-https://example.com}/x'}":                             false,
+		"match: {path: /a}, redirect: {to: 'https://example.com/${NAME}'}":                                false,
+		"match: {path: /a, host: '${HOST}'}, redirect: {to: https://example.com/}":                        false,
+		"match: {path: '/${NAME}'}, redirect: {to: https://example.com/}":                                 false,
+		"match: {type: regex, pattern: '^/(?P<name>.*)'}, redirect: {to: 'https://example.com/${name}'}":  true,
+		"match: {type: regex, pattern: '^/(?P<name>.*)'}, redirect: {to: 'https://example.com/${other}'}": false,
+		"match: {type: regex, pattern: '^/(.*)'}, redirect: {to: 'https://example.com/${1}'}":             true,
+	} {
+		_, err := ParseBytes([]byte("rules: [{id: a, " + rule + "}]"))
+		if ok && err != nil || !ok && (err == nil || !strings.Contains(err.Error(), "not expanded in remote")) {
+			t.Errorf("%s: %v", rule, err)
+		}
 	}
 }

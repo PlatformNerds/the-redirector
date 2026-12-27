@@ -139,3 +139,26 @@ func FuzzLocation(f *testing.F) {
 		}
 	})
 }
+
+func TestDestination_SchemesAndPercent(t *testing.T) {
+	for to, want := range map[string]string{
+		"https:example.com":            "",
+		"http:/example.com":            "",
+		"javascript:alert(1)":          "",
+		"JavaScript://x/%0aalert(1)":   "",
+		"data:text/html,x":             "",
+		"vbscript:x":                   "",
+		"mailto:a@example.com":         "mailto:a@example.com",
+		"myapp://open/x":               "myapp://open/x",
+		"https://example.com/100%":     "https://example.com/100%25",
+		"https://example.com/%%20%%zz": "https://example.com/%25%20%25%25zz",
+		"https://example.com/50%-off":  "https://example.com/50%25-off",
+		"https://example.com/a%20b?%4": "https://example.com/a%20b?%254",
+	} {
+		r := Rule{Match: Match{Type: MatchTypeExact, Path: "/a"}, Redirect: Redirect{Status: 301, To: to}}
+		got, err := r.Location("/a", nil, "")
+		if (err != nil) != (want == "") || got != want {
+			t.Errorf("%s: got %q, error %v", to, got, err)
+		}
+	}
+}

@@ -40,6 +40,11 @@ func ParseBytes(data []byte) (*Config, error) {
 	if len(cfg.Rules) == 0 {
 		return nil, errors.New("no rules defined")
 	}
+	for i := range cfg.Rules {
+		if ref := cfg.Rules[i].envReference(); ref != "" {
+			return nil, fmt.Errorf("rule %s: environment variables such as %s are not expanded in remote or pushed configuration; write the value out, or fill it in before publishing", cfg.Rules[i].ID, ref)
+		}
+	}
 	return finish(&cfg)
 }
 
@@ -118,6 +123,23 @@ func MarshalRules(cfg *Config) ([]byte, error) {
 		Version   string `yaml:"version,omitempty"`
 		Rules     []Rule `yaml:"rules"`
 	}{Version: cfg.Version, Rules: cfg.Rules})
+}
+
+// envReference returns the first reference in r to what must be a variable,
+// because the pattern has no capture group of that name.
+func (r *Rule) envReference() string {
+	groups := map[string]bool{}
+	for _, m := range namedGroupRegex.FindAllStringSubmatch(r.Match.Pattern, -1) {
+		groups[m[1]] = true
+	}
+	for _, s := range []string{r.Match.Host, r.Match.Path, r.Match.Pattern, r.Redirect.To, r.Redirect.Location} {
+		for _, m := range envRegex.FindAllStringSubmatch(s, -1) {
+			if !groups[m[1]] || m[2] != "" {
+				return m[0]
+			}
+		}
+	}
+	return ""
 }
 
 func finish(cfg *Config) (*Config, error) {

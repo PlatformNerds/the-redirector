@@ -54,7 +54,9 @@ func ParseShortForm(line string) (*ShortFormRule, error) {
 		Status:      301, // Default
 	}
 
-	rule.splitHost()
+	if err := rule.splitHost(); err != nil {
+		return nil, err
+	}
 	if matches[3] != "" {
 		if err := rule.applyOptions(strings.Split(matches[3], ",")); err != nil {
 			return nil, err
@@ -64,13 +66,17 @@ func ParseShortForm(line string) (*ShortFormRule, error) {
 }
 
 // splitHost moves the host of a "host:/path" source into its own field.
-func (s *ShortFormRule) splitHost() {
+func (s *ShortFormRule) splitHost() error {
 	if strings.HasPrefix(s.Source, "/") || strings.HasPrefix(s.Source, "^") {
-		return
+		return nil
+	}
+	if strings.Contains(s.Source, "://") {
+		return fmt.Errorf("source %q must be /path or host:/path, without http://", s.Source)
 	}
 	if host, path, ok := strings.Cut(s.Source, ":"); ok && host != "" && !strings.Contains(host, "/") {
 		s.Host, s.Source = host, path
 	}
+	return nil
 }
 
 func (s *ShortFormRule) applyOptions(options []string) error {
@@ -141,7 +147,9 @@ func ParseCSVLine(line string) (*ShortFormRule, error) {
 		Status:      301, // Default
 	}
 
-	rule.splitHost()
+	if err := rule.splitHost(); err != nil {
+		return nil, err
+	}
 	if err := rule.applyOptions(parts[2:]); err != nil {
 		return nil, err
 	}

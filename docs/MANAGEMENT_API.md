@@ -71,7 +71,7 @@ curl -X POST -H "X-API-Key: $API_KEY" --data-binary @rules.yaml \
 - Authentication must be enabled, also on a loopback address.
 - The body is a configuration with `version`, `defaults` and `rules`. The rules
   replace all current ones. Any other section, `rules_include` and an empty rule
-  set are errors, and `${VAR}` is not expanded.
+  set are errors, and so is `${VAR}` in a rule.
 - `status` is `applied`, or `unchanged` if the rules are the same. Invalid rules
   get a 422 with the reason, and nothing changes.
 

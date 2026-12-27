@@ -251,12 +251,12 @@ func TestReload_RotatesKeysAndRefusesToDropAuth(t *testing.T) {
 func TestPush(t *testing.T) {
 	s, path := load(t, authYAML+rules)
 	push := func(key, body string) (int, string) { return api(t, s, "POST", "/api/v1/config", key, body) }
-	const pushed = `{version: v2, rules: [{id: n, match: {path: /n}, redirect: {to: "https://new.example/${HOME}"}}]}`
+	const pushed = `{version: v2, rules: [{id: n, match: {path: /n}, redirect: {to: "https://new.example/$HOME"}}]}`
 
 	if got, body := push("k-write", pushed); got != 200 || !strings.Contains(body, `"applied"`) {
 		t.Fatalf("push: %d %s", got, body)
 	}
-	if _, loc := location(t, s, "/n"); loc != "https://new.example/$%7BHOME%7D" {
+	if _, loc := location(t, s, "/n"); loc != "https://new.example/$HOME" {
 		t.Errorf("pushed rule: %q", loc)
 	}
 	if status, _ := location(t, s, "/old"); status != 404 {
@@ -266,7 +266,8 @@ func TestPush(t *testing.T) {
 		t.Errorf("same push again: %d %s", got, body)
 	}
 	for name, body := range map[string]string{
-		"empty": "", "no rules": "rules: []", "bad yaml": "{", "auth section": "auth: {enabled: false}\n" + pushedRule,
+		"variable": `rules: ['/x -> https://${HOME}.example/']`,
+		"empty":    "", "no rules": "rules: []", "bad yaml": "{", "auth section": "auth: {enabled: false}\n" + pushedRule,
 		"server section": "server: {port: 1}\n" + pushedRule, "unsafe": `rules: ['^/(\w+)$ -> https://$1.example/']`,
 	} {
 		if got, resp := push("k-write", body); got != 422 {
