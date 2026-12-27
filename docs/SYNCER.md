@@ -281,6 +281,9 @@ When your syncer config defines multiple sources, lint automatically detects con
 
 The syncer config already encodes source names, prefixes, and priorities — no extra arguments needed.
 
+This reports every overlap, including those that a sync accepts because it is clear
+which team wins (see [Conflict Resolution Modes](#conflict-resolution-modes)).
+
 Example output:
 ```
 The Redirector - Multi-Team Config Linter
@@ -300,7 +303,7 @@ These rules from different teams may conflict at runtime:
      Rules: eng/api-users, platform/api-override
      Type: exact
 
-  2. Prefix rules overlap: '/docs/' and '/docs/v1/' may match the same paths
+  2. prefix '/docs/' and prefix '/docs/v1/' match the same paths
      Path: /docs/ vs /docs/v1/
      Teams: marketing vs engineering
      Rules: marketing/docs-redirect, eng/docs-v1
@@ -319,7 +322,8 @@ The linter detects redirect loops that would cause infinite request cycles. This
 
 #### How It Works
 
-The linter builds a **directed graph** from all redirect rules and runs **depth-first search (DFS)** cycle detection:
+The linter makes up a request for each rule and follows it, with the matching of the
+redirector, until the redirects leave this service or repeat:
 
 ```
  ┌──────────┐     ┌──────────┐     ┌──────────┐
@@ -331,7 +335,9 @@ The linter builds a **directed graph** from all redirect rules and runs **depth-
        └──────────────────────────────────┘
 ```
 
-Each rule is an edge: from the path it matches to the path it redirects to. When the graph has a cycle, the linter traces the full chain and reports it as an error.
+A destination belongs to this service if it has no host, or a host that a rule names.
+Moving `old.example.com/docs` to `new.example.com/docs` is not a loop, even if there
+are rules for both hosts.
 
 #### What It Detects
 

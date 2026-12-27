@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
 )
@@ -823,5 +824,43 @@ func TestLinter_LoopsAreHostAware(t *testing.T) {
 		if found != tt.loop {
 			t.Errorf("%s: loop reported as %q, want %q", tt.name, found, tt.loop)
 		}
+	}
+}
+
+// The time must not grow with the square of the number of rules.
+func TestLinter_LargeRuleSet(t *testing.T) {
+	cfg := &config.Config{}
+	for i := range 20000 {
+		cfg.Rules = append(cfg.Rules, config.Rule{
+			ID:       fmt.Sprint("r", i),
+			Priority: i % 3,
+			Match:    config.Match{Type: []config.MatchType{config.MatchTypeExact, config.MatchTypePrefix}[i%2], Path: fmt.Sprintf("/%d/page", i)},
+			Redirect: config.Redirect{Status: 301, To: "https://example.com/"},
+		})
+	}
+	half := &config.Config{Rules: cfg.Rules[:10000]}
+	rest := &config.Config{Rules: cfg.Rules[10000:]}
+	start := time.Now()
+	New(cfg).Lint()
+	NewMultiSource([]SourceInput{{Name: "a", Config: half}, {Name: "b", Config: rest}}).Lint()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+func TestMultiSourceLinter_NormalizesHosts(t *testing.T) {
+	source := func(name, match string) SourceInput {
+		cfg, err := config.ParseBytes([]byte("rules: [{id: x, match: {" + match + "}, redirect: {to: https://example.com/}}]"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return SourceInput{Name: name, Prefix: name, Config: cfg}
+	}
+	result := NewMultiSource([]SourceInput{
+		source("a", "host: www.example.com, path: /a"),
+		source("b", "host: 'WWW.example.com.:443', path: /a"),
+	}).Lint()
+	if len(result.Conflicts) != 1 || result.Conflicts[0].MatchType != "exact" {
+		t.Errorf("conflicts %+v", result.Conflicts)
 	}
 }

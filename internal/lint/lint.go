@@ -4,10 +4,12 @@ package lint
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/overlap"
 )
 
 // Severity indicates the severity of an issue.
@@ -131,34 +133,38 @@ func (l *Linter) checkDuplicateIDs() []Issue {
 // checkOverlappingPatterns finds rules that may match the same paths.
 func (l *Linter) checkOverlappingPatterns() []Issue {
 	var issues []Issue
-
-	for i, rule1 := range l.cfg.Rules {
-		for j, rule2 := range l.cfg.Rules {
-			if i >= j {
+	index := overlap.NewIndex()
+	for i := range l.cfg.Rules {
+		rule := overlap.Of(&l.cfg.Rules[i])
+		var candidates []int
+		collect := func(j int) { candidates = append(candidates, j) }
+		index.Covering(rule, collect)
+		index.CoveredBy(rule, collect)
+		slices.Sort(candidates)
+		for _, j := range slices.Compact(candidates) {
+			earlier := l.cfg.Rules[j]
+			// Only warn if priorities are the same
+			if earlier.Priority != rule.Priority {
 				continue
 			}
-
-			if overlap := l.detectOverlap(rule1, rule2); overlap != "" {
-				// Only warn if priorities are the same
-				if rule1.Priority == rule2.Priority {
-					issues = append(issues, Issue{
-						Severity:   SeverityWarning,
-						RuleID:     rule1.ID,
-						Message:    fmt.Sprintf("Rule '%s' may overlap with '%s': %s", rule1.ID, rule2.ID, overlap),
-						Suggestion: "Consider setting different priorities to control matching order",
-					})
-				}
+			if reason := l.detectOverlap(earlier, *rule.Rule); reason != "" {
+				issues = append(issues, Issue{
+					Severity:   SeverityWarning,
+					RuleID:     earlier.ID,
+					Message:    fmt.Sprintf("Rule '%s' may overlap with '%s': %s", earlier.ID, rule.ID, reason),
+					Suggestion: "Consider setting different priorities to control matching order",
+				})
 			}
 		}
+		index.Add(rule)
 	}
-
 	return issues
 }
 
 // detectOverlap checks if two rules may match the same paths.
 func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
 	// A rule for a host takes precedence over one for all hosts.
-	if !strings.EqualFold(r1.Match.Host, r2.Match.Host) {
+	if config.NormalizeHost(r1.Match.Host) != config.NormalizeHost(r2.Match.Host) {
 		return ""
 	}
 	// Exact matches don't overlap unless identical
@@ -201,11 +207,6 @@ func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
 	}
 
 	return ""
-}
-
-// hostsOverlap reports whether some host is served by both rules.
-func hostsOverlap(r1, r2 config.Rule) bool {
-	return r1.Match.Host == "" || r2.Match.Host == "" || strings.EqualFold(r1.Match.Host, r2.Match.Host)
 }
 
 // checkGreedyPatterns finds overly greedy patterns.
@@ -301,49 +302,34 @@ func (l *Linter) checkRegexPerformance() []Issue {
 	return issues
 }
 
-// checkUnreachableRules finds rules that will never be matched.
+// checkUnreachableRules finds exact rules that a rule of higher priority hides.
+// At equal priority the router prefers the exact one.
 func (l *Linter) checkUnreachableRules() []Issue {
 	var issues []Issue
-
-	// Sort rules by priority to simulate actual matching order
-	sortedRules := make([]config.Rule, len(l.cfg.Rules))
-	copy(sortedRules, l.cfg.Rules)
-	sort.SliceStable(sortedRules, func(i, j int) bool {
-		return sortedRules[i].Priority > sortedRules[j].Priority
-	})
-
-	// Check if earlier rules shadow later ones
-	for i, rule := range sortedRules {
-		if rule.Match.Type == config.MatchTypeExact {
-			continue // Exact matches are fine
-		}
-
-		// Check if this rule shadows any later exact matches
-		for j := i + 1; j < len(sortedRules); j++ {
-			later := sortedRules[j]
-			// At equal priority the router prefers exact matches.
-			if later.Match.Type != config.MatchTypeExact || later.Priority == rule.Priority || !hostsOverlap(rule, later) {
-				continue
-			}
-
-			// Check if the prefix/glob/regex would match the exact path
-			if l.wouldMatch(rule, later.Match.Path) {
-				issues = append(issues, Issue{
-					Severity:   SeverityWarning,
-					RuleID:     later.ID,
-					Message:    fmt.Sprintf("Rule '%s' may be unreachable - shadowed by '%s'", later.ID, rule.ID),
-					Suggestion: fmt.Sprintf("Rule '%s' matches path '%s' first", rule.ID, later.Match.Path),
-				})
-			}
+	broad := overlap.NewIndex()
+	for i := range l.cfg.Rules {
+		if l.cfg.Rules[i].Match.Type != config.MatchTypeExact {
+			broad.Add(overlap.Of(&l.cfg.Rules[i]))
 		}
 	}
-
+	for i := range l.cfg.Rules {
+		rule := &l.cfg.Rules[i]
+		if rule.Match.Type != config.MatchTypeExact {
+			continue
+		}
+		shape := overlap.Of(rule)
+		broad.Covering(shape, func(j int) {
+			if other := broad.Get(j); other.Priority > rule.Priority && other.Covers(shape) {
+				issues = append(issues, Issue{
+					Severity:   SeverityWarning,
+					RuleID:     rule.ID,
+					Message:    fmt.Sprintf("Rule '%s' may be unreachable - shadowed by '%s'", rule.ID, other.ID),
+					Suggestion: fmt.Sprintf("Rule '%s' matches path '%s' first", other.ID, rule.Match.Path),
+				})
+			}
+		})
+	}
 	return issues
-}
-
-// wouldMatch checks if a rule would match a given path.
-func (l *Linter) wouldMatch(rule config.Rule, path string) bool {
-	return l.pathMatchesRule(path, rule)
 }
 
 // checkMissingDefaults finds rules that might benefit from defaults.
@@ -367,21 +353,6 @@ func (l *Linter) checkMissingDefaults() []Issue {
 	}
 
 	return issues
-}
-
-// pathMatchesRule checks if a given path would be matched by a rule.
-func (l *Linter) pathMatchesRule(path string, rule config.Rule) bool {
-	switch rule.Match.Type {
-	case config.MatchTypeExact:
-		return path == rule.Match.Path
-	case config.MatchTypePrefix:
-		return config.PrefixMatches(rule.Match.Path, path)
-	case config.MatchTypeRegex, config.MatchTypeGlob:
-		if re := rule.CompiledRegex(); re != nil { // compiled by validation
-			return re.MatchString(path)
-		}
-	}
-	return false
 }
 
 // generateRegexSamples produces sample paths from a regex pattern by
@@ -450,7 +421,7 @@ type MultiSourceConflict struct {
 	Path        string   `json:"path"`
 	Sources     []string `json:"sources"`
 	RuleIDs     []string `json:"rule_ids"`
-	MatchType   string   `json:"match_type"` // "exact", "overlap", "potential"
+	MatchType   string   `json:"match_type"` // "exact" or "overlap"
 	Description string   `json:"description"`
 }
 
@@ -523,183 +494,49 @@ func (m *MultiSourceLinter) Lint() *MultiSourceResult {
 	return result
 }
 
-// checkCrossSourceConflicts detects conflicts between different sources.
+// checkCrossSourceConflicts finds rules of different sources that match the
+// same requests.
 func (m *MultiSourceLinter) checkCrossSourceConflicts() []MultiSourceConflict {
-	var conflicts []MultiSourceConflict
-
-	// Build a map of path -> (source, rule) for conflict detection
-	type pathEntry struct {
-		source string
-		ruleID string
-		prefix string
-		rule   config.Rule
-	}
-
-	pathMap := make(map[string][]pathEntry)
-
-	for _, src := range m.sources {
-		for _, rule := range src.Config.Rules {
-			// Determine the path key
-			pathKey := rule.Match.Path
-			if pathKey == "" {
-				pathKey = rule.Match.Pattern
-			}
-			if rule.Match.Host != "" {
-				pathKey = rule.Match.Host + ":" + pathKey
-			}
-
-			prefixedID := rule.ID
-			if src.Prefix != "" {
-				prefixedID = src.Prefix + "/" + rule.ID
-			}
-
-			pathMap[pathKey] = append(pathMap[pathKey], pathEntry{
-				source: src.Name,
-				ruleID: prefixedID,
-				prefix: src.Prefix,
-				rule:   rule,
-			})
+	conflicts := []MultiSourceConflict{}
+	index := overlap.NewIndex()
+	var owners []int
+	id := func(source int, rule overlap.Rule) string {
+		if prefix := m.sources[source].Prefix; prefix != "" {
+			return prefix + "/" + rule.ID
 		}
+		return rule.ID
 	}
-
-	// Find exact path conflicts
-	for path, entries := range pathMap {
-		if len(entries) > 1 {
-			// Check if entries are from different sources
-			sourceSet := make(map[string]bool)
-			for _, e := range entries {
-				sourceSet[e.source] = true
-			}
-
-			if len(sourceSet) > 1 {
-				var sources, ruleIDs []string
-				for _, e := range entries {
-					sources = append(sources, e.source)
-					ruleIDs = append(ruleIDs, e.ruleID)
-				}
-
-				conflicts = append(conflicts, MultiSourceConflict{
-					Path:        path,
-					Sources:     sources,
-					RuleIDs:     ruleIDs,
-					MatchType:   "exact",
-					Description: fmt.Sprintf("Multiple teams define rules for the same path '%s'", path),
-				})
-			}
-		}
-	}
-
-	// Check for potential overlaps (prefix vs exact, glob patterns, etc.)
-	for i, src1 := range m.sources {
-		for j, src2 := range m.sources {
-			if i >= j {
-				continue
-			}
-
-			for _, rule1 := range src1.Config.Rules {
-				for _, rule2 := range src2.Config.Rules {
-					if overlap := detectCrossSourceOverlap(rule1, rule2); overlap != "" {
-						id1 := rule1.ID
-						id2 := rule2.ID
-						if src1.Prefix != "" {
-							id1 = src1.Prefix + "/" + id1
-						}
-						if src2.Prefix != "" {
-							id2 = src2.Prefix + "/" + id2
-						}
-
-						// Skip if this is already detected as an exact conflict
-						alreadyDetected := false
-						for _, c := range conflicts {
-							if c.MatchType == "exact" && containsAll(c.RuleIDs, []string{id1, id2}) {
-								alreadyDetected = true
-								break
-							}
-						}
-
-						if !alreadyDetected {
-							conflicts = append(conflicts, MultiSourceConflict{
-								Path:        fmt.Sprintf("%s vs %s", rule1.Match.Path+rule1.Match.Pattern, rule2.Match.Path+rule2.Match.Pattern),
-								Sources:     []string{src1.Name, src2.Name},
-								RuleIDs:     []string{id1, id2},
-								MatchType:   "overlap",
-								Description: overlap,
-							})
-						}
-					}
+	for s, src := range m.sources {
+		for i := range src.Config.Rules {
+			rule := overlap.Of(&src.Config.Rules[i])
+			var others []int
+			collect := func(j int) {
+				if owners[j] != s {
+					others = append(others, j)
 				}
 			}
+			index.Covering(rule, collect)
+			index.CoveredBy(rule, collect)
+			slices.Sort(others)
+			for _, j := range slices.Compact(others) {
+				other := index.Get(j)
+				a, b := other.Match.Path+other.Match.Pattern, rule.Match.Path+rule.Match.Pattern
+				c := MultiSourceConflict{
+					Path:        a + " vs " + b,
+					Sources:     []string{m.sources[owners[j]].Name, src.Name},
+					RuleIDs:     []string{id(owners[j], other), id(s, rule)},
+					MatchType:   "overlap",
+					Description: fmt.Sprintf("%s '%s' and %s '%s' match the same paths", other.Match.Type, a, rule.Match.Type, b),
+				}
+				if other.SamePath(rule) {
+					c.Path, c.MatchType = b, "exact"
+					c.Description = fmt.Sprintf("Multiple teams define rules for the same path '%s'", b)
+				}
+				conflicts = append(conflicts, c)
+			}
+			index.Add(rule)
+			owners = append(owners, s)
 		}
 	}
-
 	return conflicts
-}
-
-// detectCrossSourceOverlap checks if two rules from different sources may conflict.
-func detectCrossSourceOverlap(r1, r2 config.Rule) string {
-	if !hostsOverlap(r1, r2) {
-		return ""
-	}
-
-	// Get paths
-	path1 := r1.Match.Path
-	if path1 == "" {
-		path1 = r1.Match.Pattern
-	}
-	path2 := r2.Match.Path
-	if path2 == "" {
-		path2 = r2.Match.Pattern
-	}
-
-	// Exact matches don't overlap unless identical (already caught above)
-	if r1.Match.Type == config.MatchTypeExact && r2.Match.Type == config.MatchTypeExact {
-		return ""
-	}
-
-	// Prefix overlaps
-	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypePrefix {
-		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) || config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
-			return fmt.Sprintf("Prefix rules overlap: '%s' and '%s' may match the same paths", r1.Match.Path, r2.Match.Path)
-		}
-	}
-
-	// Prefix vs exact
-	if r1.Match.Type == config.MatchTypePrefix && r2.Match.Type == config.MatchTypeExact {
-		if config.PrefixMatches(r1.Match.Path, r2.Match.Path) {
-			return fmt.Sprintf("Prefix '%s' would match exact path '%s'", r1.Match.Path, r2.Match.Path)
-		}
-	}
-	if r2.Match.Type == config.MatchTypePrefix && r1.Match.Type == config.MatchTypeExact {
-		if config.PrefixMatches(r2.Match.Path, r1.Match.Path) {
-			return fmt.Sprintf("Prefix '%s' would match exact path '%s'", r2.Match.Path, r1.Match.Path)
-		}
-	}
-
-	// Glob catch-all can overlap with anything below it
-	if r1.Match.Type == config.MatchTypeGlob && strings.Contains(r1.Match.Pattern, "**") {
-		if base := strings.TrimSuffix(r1.Match.Pattern, "/**"); base == "" || config.PrefixMatches(base, path2) {
-			return fmt.Sprintf("Glob '%s' may catch paths meant for '%s'", r1.Match.Pattern, path2)
-		}
-	}
-	if r2.Match.Type == config.MatchTypeGlob && strings.Contains(r2.Match.Pattern, "**") {
-		if base := strings.TrimSuffix(r2.Match.Pattern, "/**"); base == "" || config.PrefixMatches(base, path1) {
-			return fmt.Sprintf("Glob '%s' may catch paths meant for '%s'", r2.Match.Pattern, path1)
-		}
-	}
-
-	return ""
-}
-
-// containsAll checks if slice a contains all elements of slice b.
-func containsAll(a, b []string) bool {
-	m := make(map[string]bool)
-	for _, v := range a {
-		m[v] = true
-	}
-	for _, v := range b {
-		if !m[v] {
-			return false
-		}
-	}
-	return true
 }
