@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,10 +134,12 @@ func getJSON(client *http.Client, req *http.Request, out any) error {
 
 // configCache fetches configs with conditional requests. "Not modified" means
 // the config that was parsed earlier is still current; it is not a failure.
+// The same config is also returned if the server sent the same content again.
 type configCache struct {
 	mu   sync.Mutex
 	url  string
 	etag string
+	hash [sha256.Size]byte
 	cfg  *config.Config
 }
 
@@ -169,13 +172,18 @@ func (c *configCache) fetch(client *http.Client, req *http.Request) (*config.Con
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", safeURL(req.URL), err)
 	}
+	hash := sha256.Sum256(data)
+	if c.cfg != nil && c.url == target && c.hash == hash {
+		c.etag = resp.Header.Get("ETag")
+		return c.cfg, nil
+	}
 	cfg, err := config.ParseBytes(data)
 	if err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
 	// Remember the ETag only once the content is known to be good. Otherwise a
 	// broken file would be "not modified" from then on.
-	c.url, c.etag, c.cfg = target, resp.Header.Get("ETag"), cfg
+	c.url, c.etag, c.hash, c.cfg = target, resp.Header.Get("ETag"), hash, cfg
 	return cfg, nil
 }
 

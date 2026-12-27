@@ -187,11 +187,12 @@ func (s *SecretsManagerSource) getSecret(ctx context.Context) ([]byte, error) {
 	if result.VersionId != nil {
 		s.lastVersion = *result.VersionId
 	}
+	version := s.lastVersion
 	s.mu.Unlock()
 
 	log.Debug().
 		Str("secret_id", s.cfg.SecretID).
-		Str("version", s.lastVersion).
+		Str("version", version).
 		Int("bytes", len(data)).
 		Msg("Fetched secret from Secrets Manager")
 

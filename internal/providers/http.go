@@ -108,9 +108,9 @@ func (h *HTTPSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 	return pollForChanges(ctx, "http", h.options.PollInterval, h.Fetch), nil
 }
 
-// SupportsWatch returns false — HTTP uses polling, not real-time push.
+// SupportsWatch returns true: changes are found by polling.
 func (h *HTTPSource) SupportsWatch() bool {
-	return false
+	return true
 }
 
 // Validate checks that the HTTP endpoint is accessible.

@@ -1,6 +1,11 @@
 package providers
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -197,4 +202,29 @@ func TestSecretsManagerSource_Registry(t *testing.T) {
 	if source.Name() != "secretsmanager" {
 		t.Errorf("Name() = %q, want %q", source.Name(), "secretsmanager")
 	}
+}
+
+// The syncer and the watcher fetch at the same time; run with -race.
+func TestSecretsManagerSource_ConcurrentFetch(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		fmt.Fprint(w, `{"VersionId": "v1", "SecretString": "rules: [{id: a, match: {path: /a}, redirect: {to: https://example.com/}}]"}`)
+	}))
+	defer srv.Close()
+	for k, v := range map[string]string{
+		"AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "y", "AWS_REGION": "us-east-1", "AWS_ENDPOINT_URL": srv.URL,
+		"AWS_CONFIG_FILE": "/dev/null", "AWS_SHARED_CREDENTIALS_FILE": "/dev/null",
+	} {
+		t.Setenv(k, v)
+	}
+	source := newTestSource(t, "secretsmanager", map[string]any{"secret_id": "s", "cache_ttl": "1ns"})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := source.Fetch(context.Background()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 }

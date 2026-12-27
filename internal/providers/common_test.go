@@ -119,7 +119,7 @@ func TestConditionalFetch(t *testing.T) {
 					t.Fatal("broken config accepted")
 				}
 			}
-			body, etag = validTestConfig, `"3"`
+			body, etag = validTestConfig+"\n", `"3"`
 			if third, err := source.Fetch(context.Background()); err != nil || third == first {
 				t.Fatalf("after repair: new=%v err=%v", third != first, err)
 			}
