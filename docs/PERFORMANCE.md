@@ -15,7 +15,7 @@ The Redirector is designed for high-throughput, low-latency redirect workloads. 
 
 ### Local Testing
 
-- **Go 1.21+** - For building the redirector
+- **Go 1.27+** - For building the redirector
 - **k6** - Load testing tool
   ```bash
   # macOS
@@ -104,9 +104,9 @@ When using Docker for resource-limited testing:
 | `medium` | 2 cores | 256 MB | Standard deployment |
 | `high` | 4 cores | 512 MB | High-traffic deployment |
 
-## Performance Baselines
+## Performance Goals
 
-Expected performance characteristics on typical hardware:
+These are goals, not measurements. Measure on your own hardware before relying on them.
 
 ### Latency Targets
 
@@ -118,20 +118,12 @@ Expected performance characteristics on typical hardware:
 
 ### Throughput Targets
 
-| Configuration | Expected RPS | Notes |
+| Configuration | Goal (RPS) | Notes |
 |---------------|--------------|-------|
 | Single core | 50,000+ | Exact matches |
 | Single core | 20,000+ | Mixed workload |
 | Single core | 10,000+ | Regex-heavy |
 | 4 cores | 150,000+ | Mixed workload |
-
-### Memory Usage
-
-| Rules Count | Memory Usage |
-|-------------|--------------|
-| 100 rules | ~20 MB |
-| 1,000 rules | ~50 MB |
-| 10,000 rules | ~150 MB |
 
 ## Interpreting Results
 
@@ -192,7 +184,7 @@ If thresholds fail, k6 exits with code 99. Common causes:
 ### Automatic Testing
 
 - **Pull Requests**: Smoke test runs automatically on PRs touching performance-critical code
-- **Weekly**: Full benchmark suite runs every Monday at 6 AM UTC
+- Go benchmarks are compared with the base branch; the result is in the job summary
 
 ### Manual Trigger
 
@@ -203,8 +195,8 @@ If thresholds fail, k6 exits with code 99. Common causes:
 
 ### Viewing Results
 
-1. Go to the workflow run
-2. Download artifacts for each profile
+1. Go to the workflow run, which shows the summary
+2. Download the artifact
 3. Review `summary_*.md` files for overview
 4. Check `*.log` files for detailed k6 output
 
@@ -239,9 +231,9 @@ stats:
 
 ### Rule Ordering
 
-1. Put high-traffic exact matches first
-2. Avoid catch-all patterns without negative priority
-3. Keep regex patterns simple when possible
+1. Prefer exact rules. They are found in a map, whatever their number
+2. Prefix, regex and glob rules are tried one by one, so keep their number low
+3. Give catch-all patterns a negative priority
 
 ## Troubleshooting
 
@@ -254,8 +246,8 @@ stats:
 
 ### High Latency Spikes
 
-1. Check for GC pauses: add `-gcflags="-m"` to build
-2. Monitor memory with pprof
+1. Check for GC pauses: start with `GODEBUG=gctrace=1`
+2. Profile with pprof: set `server.enable_pprof` and open `/debug/pprof/`
 3. Check for lock contention
 
 ### Connection Errors

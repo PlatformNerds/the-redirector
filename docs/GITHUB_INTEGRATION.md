@@ -8,7 +8,7 @@ The GitHub integration allows you to:
 - Store redirect configurations in a Git repository
 - Use releases for production deployments
 - Use branches for staging/development
-- Receive real-time updates via webhooks
+- Update at once with webhooks
 - Audit all configuration changes through Git history
 
 ## Architecture
@@ -20,9 +20,8 @@ The GitHub integration allows you to:
 │   main branch ─────────────────────────────────────────────────────│
 │     │                                                               │
 │     ├─── config/                                                    │
-│     │    ├── base.yaml          (shared config)                    │
-│     │    ├── production.yaml    (production overrides)             │
-│     │    └── staging.yaml       (staging overrides)                │
+│     │    ├── production.yaml    (production)                       │
+│     │    └── staging.yaml       (staging)                          │
 │     │                                                               │
 │     └─── README.md                                                  │
 │                                                                     │
@@ -65,9 +64,9 @@ The GitHub integration allows you to:
 2. Configure the app:
    ```
    App Name: redirector-sync
-   Homepage URL: https://your-org.github.io/the-redirector
-   Webhook URL: https://syncer.your-domain.com/webhook/github
-   Webhook Secret: <generate-secure-secret>
+   Homepage URL: https://github.com/PlatformNerds/the-redirector
+   Webhook URL: https://syncer.example.com/webhook
+   Webhook Secret: <output of "openssl rand -hex 32">
    ```
 
 3. Set permissions:
@@ -107,9 +106,10 @@ Best for small teams or development environments.
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/production.yaml"
-    token: ${GITHUB_TOKEN}
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      token: ${GITHUB_TOKEN}
 ```
 
 ### Method 2: GitHub App - Recommended for Production
@@ -119,13 +119,14 @@ Best for production. Tokens auto-rotate, permissions are fine-grained, and the A
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/production.yaml"
-    app:
-      app_id: 123456
-      installation_id: 12345678
-      private_key_path: /secrets/github-app-key.pem
-      # Or inline: private_key: ${GITHUB_APP_PRIVATE_KEY}
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      app:
+        app_id: 123456
+        installation_id: 12345678
+        private_key_path: /secrets/github-app-key.pem
+        # Or inline: private_key: ${GITHUB_APP_PRIVATE_KEY}
 ```
 
 The provider handles the full GitHub App auth flow:
@@ -140,31 +141,28 @@ The provider handles the full GitHub App auth flow:
 
 ```yaml
 # syncer.yaml
-version: "1.0"
-
 sources:
-  - type: github
-    repository: "my-org/redirect-config"
-    path: "config/production.yaml"
-    strategy: release
-    environment: production
+  - name: production
+    type: github
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      strategy: release
+      environment: production
+      app:                              # or token: ${GITHUB_TOKEN}
+        app_id: 123456
+        installation_id: 12345678
+        private_key_path: /secrets/github-app-key.pem
 
-    # Auth option 1: PAT
-    token: ${GITHUB_TOKEN}
-
-    # Auth option 2: GitHub App
-    app:
-      app_id: 123456
-      installation_id: 12345678
-      private_key_path: /secrets/github-app-key.pem
-
-    webhook_secret: ${GITHUB_WEBHOOK_SECRET}
+webhook:
+  enabled: true
+  port: 8082
+  secret: ${GITHUB_WEBHOOK_SECRET}
 
 targets:
-  - url: http://redirector:8081
-    auth:
-      type: bearer
-      token: ${REDIRECTOR_API_TOKEN}
+  - name: redirector
+    url: http://redirector:8081
+    api_key: ${REDIRECTOR_API_KEY}
 ```
 
 ### Environment Variables
@@ -177,25 +175,26 @@ export GITHUB_TOKEN="ghp_xxxxxxxxxxxxxxxxxxxx"
 export GITHUB_APP_PRIVATE_KEY="$(cat private-key.pem)"
 
 # Webhook secret for validating payloads
-export GITHUB_WEBHOOK_SECRET="your-webhook-secret"
+export GITHUB_WEBHOOK_SECRET="$(openssl rand -hex 32)"
 
-# API token for pushing to redirector
-export REDIRECTOR_API_TOKEN="your-api-token"
+# API key with write permission on the redirector
+export REDIRECTOR_API_KEY="..."
 ```
 
 ## Deployment Strategies
 
 ### Strategy 1: Release-Based (Recommended for Production)
 
-Only deploy when a GitHub Release is published.
+Use the newest published GitHub Release.
 
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/production.yaml"
-    strategy: release
-    environment: production  # Only non-prerelease releases
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      strategy: release
+      environment: production  # Only non-prerelease releases
 ```
 
 **Workflow:**
@@ -203,7 +202,7 @@ sources:
 2. Test changes in staging
 3. Create a new release (e.g., `v1.2.0`)
 4. Webhook triggers config deployment
-5. All redirector instances update atomically
+5. Each redirector instance switches to the new rules at once
 
 ### Strategy 2: Branch-Based (For Staging/Development)
 
@@ -212,13 +211,14 @@ Deploy on every push to a branch.
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/staging.yaml"
-    strategy: branch
-    environment: staging  # Maps to 'staging' branch
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/staging.yaml"
+      strategy: branch
+      environment: staging  # Maps to 'staging' branch
 ```
 
-**Environment to Branch Mapping:**
+Or name the branch with `ref: my-branch`. Without `ref`, `environment` selects it:
 | Environment | Branch |
 |-------------|--------|
 | production | main |
@@ -227,15 +227,16 @@ sources:
 
 ### Strategy 3: Tag-Based with Pattern Matching
 
-Deploy when a tag matching a glob pattern is created.
+Use the newest tag that matches a glob pattern.
 
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/production.yaml"
-    strategy: tag
-    tag_pattern: "v*"           # Only deploy on tags starting with "v"
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      strategy: tag
+      tag_pattern: "v*"           # Only deploy on tags starting with "v"
 ```
 
 **Pattern examples:**
@@ -245,7 +246,7 @@ sources:
 | `config-*` | `config-1.0`, `config-prod` | `v1.0`, `release` |
 | `release-[0-9]*` | `release-1`, `release-23` | `release-beta` |
 
-Without `tag_pattern`, the latest tag (by date) is always used. With a pattern, only tags matching the glob are considered.
+Without `tag_pattern`, the first tag that GitHub lists is used. With a pattern, only tags matching the glob are considered.
 
 ### Strategy 4: Pre-release (Staging with Releases)
 
@@ -254,11 +255,26 @@ Use GitHub pre-releases for staging.
 ```yaml
 sources:
   - type: github
-    repository: "my-org/redirect-config"
-    path: "config/staging.yaml"
-    strategy: release
-    environment: staging  # Pre-releases only
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/staging.yaml"
+      strategy: release
+      environment: staging  # Pre-releases only
 ```
+
+### Strategy 5: Pinned Commit
+
+```yaml
+sources:
+  - type: github
+    config:
+      repository: "my-org/redirect-config"
+      path: "config/production.yaml"
+      ref: 0123456789abcdef0123456789abcdef01234567   # the full SHA
+```
+
+A revision that does not exist is an error. The syncer never falls back to the
+default branch.
 
 ## Config Repository Structure
 
@@ -273,12 +289,8 @@ redirect-config/
 │       └── validate.yaml         # CI validation
 │
 ├── config/
-│   ├── base.yaml                 # Shared rules
-│   ├── production.yaml           # Production overrides
-│   └── staging.yaml              # Staging overrides
-│
-└── schemas/
-    └── config-schema.json        # JSON Schema for validation
+│   ├── production.yaml
+│   └── staging.yaml
 ```
 
 ### CODEOWNERS
@@ -307,61 +319,26 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Install redirector CLI
-        run: |
-          curl -L https://github.com/your-org/the-redirector/releases/latest/download/redirector-cli-linux-amd64 -o /usr/local/bin/redirector-cli
-          chmod +x /usr/local/bin/redirector-cli
+      - uses: actions/checkout@v7
 
       - name: Validate configs
         run: |
           for config in config/*.yaml; do
-            echo "Validating $config..."
-            redirector-cli validate "$config"
+            docker run --rm -v "$PWD:/work:ro" --entrypoint redirector-sync \
+              ghcr.io/platformnerds/the-redirector:1.0.0 -lint -lint-config "/work/$config"
           done
-
-      - name: Check for conflicts
-        run: |
-          # Ensure no duplicate rule IDs across configs
-          redirector-cli check-conflicts config/
 ```
 
 ## Webhook Setup
 
-### Webhook Handler
+`redirector-sync` accepts webhooks at `POST /webhook`, on the port from the `webhook`
+section. It checks the `X-Hub-Signature-256` header before anything else and answers
+403 if the signature is missing or wrong.
 
-The redirector-sync exposes a webhook endpoint:
+Every authentic event except `ping` starts a sync of all sources. Which revision is
+used depends on `strategy`, so a push does nothing if a source waits for releases.
 
-```
-POST /webhook/github
-Headers:
-  X-GitHub-Event: release
-  X-Hub-Signature-256: sha256=...
-  X-GitHub-Delivery: <uuid>
-```
-
-### Verifying Webhooks
-
-```go
-// Validate webhook signature
-func validateWebhook(payload []byte, signature, secret string) bool {
-    mac := hmac.New(sha256.New, []byte(secret))
-    mac.Write(payload)
-    expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
-    return hmac.Equal([]byte(signature), []byte(expected))
-}
-```
-
-### Supported Events
-
-| Event | Action | Strategy | Result |
-|-------|--------|----------|--------|
-| `release` | `published` | release | Deploy new release |
-| `push` | - | branch | Deploy branch update (only if matching env branch) |
-| `create` | ref_type=tag | tag | Deploy new tag (filtered by `tag_pattern` if set) |
-
-When `tag_pattern` is configured, only tags matching the glob pattern trigger deployment. Non-matching tag creation events are silently ignored.
+GitHub gives up after 10 seconds and then shows a timeout, but the sync goes on.
 
 ## Release Workflow
 
@@ -413,17 +390,11 @@ gh release delete v1.2.0  # Delete bad release
 # Previous release (v1.1.0) will be detected as latest
 ```
 
-### Using redirector-sync API
+### Using the Management API
 
-```bash
-# List available versions
-curl http://syncer:8080/api/v1/versions
-
-# Rollback to specific version
-curl -X POST http://syncer:8080/api/v1/rollback \
-  -H "Content-Type: application/json" \
-  -d '{"version": "v1.1.0"}'
-```
+For an immediate effect, roll back the redirectors, then correct the repository. The
+next sync delivers what the repository has. See
+[MANAGEMENT_API.md](MANAGEMENT_API.md#versions-and-rollback).
 
 ### Using Git
 
@@ -438,100 +409,43 @@ gh release create v1.2.1 --notes "Rollback: Revert changes from v1.2.0"
 
 ## Monitoring
 
-### Metrics
-
-```prometheus
-# Config sync status
-redirector_config_sync_total{source="github",status="success"}
-redirector_config_sync_total{source="github",status="error"}
-
-# Config version
-redirector_config_version{source="github",version="v1.2.0"}
-
-# Webhook events
-redirector_webhook_received_total{source="github",event="release"}
-redirector_webhook_processed_total{source="github",event="release",status="success"}
-```
-
-### Alerts
+[SYNCER.md](SYNCER.md#monitoring) lists the metrics. An alert for failing syncs:
 
 ```yaml
-# Alertmanager rules
 groups:
-  - name: redirector-config
+  - name: redirector-sync
     rules:
       - alert: ConfigSyncFailed
-        expr: increase(redirector_config_sync_total{status="error"}[5m]) > 0
-        for: 5m
+        expr: redirector_sync_last_sync_success == 0
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "Config sync from GitHub failed"
-
-      - alert: WebhookDeliveryFailed
-        expr: increase(redirector_webhook_received_total[5m]) == 0
-        for: 15m
-        labels:
-          severity: warning
-        annotations:
-          summary: "No GitHub webhooks received in 15 minutes"
+          summary: "Redirect rules are not up to date"
 ```
 
 ## Troubleshooting
 
 ### Enable Debug Logging
 
-The redirector-sync and GitHub provider support debug-level logging via zerolog. Add `log_level: debug` to your syncer config:
-
-```yaml
-# syncer.yaml
-log_level: debug   # trace, debug, info (default), warn, error, fatal
-
-sources:
-  - name: "github-config"
-    type: github
-    # ...
-```
-
-Debug output includes:
-- **Source creation**: config map (with secrets redacted), auth type, strategy, environment
-- **Fetch flow**: strategy resolution, ref lookup, file URL, content size
-- **Parse diagnostics**: on failure, logs a preview of the fetched content (first 200 chars)
-- **Push retries**: target name, attempt number, backoff delay
+Set `log_level: debug` in `syncer.yaml`. Settings and fetched content are not logged,
+because they can contain secrets.
 
 ### Common Errors
 
 | Error | Cause | Fix |
 |-------|-------|-----|
-| `no suitable release found for environment production` | Default strategy is `release` but no GitHub Releases exist | Set `strategy: branch` and `ref: <branch-name>` in your syncer config |
-| `parsing config: validating config: no rules defined` | Fetched content is not valid redirect config YAML | Enable debug logging to see content preview; check your config file has a `rules:` section |
+| `no suitable release found for environment production` | Default strategy is `release` but no GitHub Releases exist | Publish a release, or set `ref: <branch>` |
+| `parsing config: validating config: no rules defined` | Fetched content is not valid redirect config YAML | Check that the file has a `rules:` section that is not empty |
 | `getting auth token: PAT token is empty` | Token env var not set or empty | Verify `${GITHUB_TOKEN}` is exported in your environment |
 | `GitHub API returned 404` | Repository, path, or ref not found | Check owner/repo, file path, and branch/tag name |
 | `GitHub API returned 401` | Invalid or expired token | Regenerate PAT or check GitHub App private key |
-
-### redirector-sync `ref` Field
-
-When using the redirector-sync YAML format, the `ref` field maps to the provider's `environment` parameter. If `ref` is set without an explicit `strategy`, the syncer defaults to `strategy: "branch"`:
-
-```yaml
-sources:
-  - name: "my-config"
-    type: github
-    github:
-      owner: "my-org"
-      repo: "my-config-repo"
-      path: "config.yaml"
-      ref: "main"              # Maps to environment, defaults to branch strategy
-      token: "${GITHUB_TOKEN}"
-```
-
-This is equivalent to setting `strategy: branch` and `environment: main` in the provider config directly.
 
 ## Security Best Practices
 
 1. **Use GitHub App** - Never use personal access tokens in production
 2. **Minimal permissions** - Only request `contents:read` and `metadata:read`
-3. **Webhook secrets** - Always validate webhook signatures
+3. **Webhook secrets** - Use a random secret; without one the listener does not start
 4. **Private key security** - Store in secrets manager, not in code
 5. **Branch protection** - Require reviews for production config
 6. **CODEOWNERS** - Enforce team ownership of config files

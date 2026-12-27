@@ -1,13 +1,13 @@
 # The Redirector
 
-A high-performance, enterprise-grade URL redirect and response service built in Go.
+A fast URL redirect and response service built in Go.
 
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go)](https://golang.org)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Overview
 
-The Redirector handles URL redirects and custom responses at massive scale with sub-millisecond latency. Unlike general-purpose reverse proxies, it's purpose-built for redirect workloads with features designed for enterprise environments.
+The Redirector handles URL redirects and custom responses from memory, without contacting other services. Unlike general-purpose reverse proxies, it's purpose-built for redirect workloads with features designed for enterprise environments.
 
 Built by a DevOps/Platform Engineer with an emphasis on **decentralized configuration ownership**. Teams that own redirects can manage their own rules — via GitHub repos, S3 buckets, or any supported source — without depending on a DevOps or Platform Engineering team to make changes on their behalf. The syncer merges multiple team configs with conflict detection and priority-based resolution. For organizations that prefer centralized management, the same architecture works with a single config source.
 
@@ -27,16 +27,17 @@ Built by a DevOps/Platform Engineer with an emphasis on **decentralized configur
 
 ### Key Features
 
-- **Blazing Fast**: Built on fasthttp with radix tree routing for < 1ms p99 latency
+- **Fast**: Built on fasthttp, with exact rules in a map
 - **Flexible Matching**: Exact paths, prefixes, regex with capture groups, and glob wildcards
 - **Host Allowlist**: O(1) early rejection of unknown hosts for DDoS mitigation
 - **Any HTTP Response**: Not just redirects - return 404, 403, 503, or any status with custom bodies
 - **Header Injection**: Add custom headers to any response
 - **Multi-File Config**: Split rules across multiple YAML files for team organization
 - **Live Monitoring**: htop-style TUI for real-time request debugging
-- **Config Linting**: Detect duplicates, conflicts, and performance issues before deployment
+- **Config Linting**: Detect loops, duplicates and conflicts before deployment
 - **Decoupled Architecture**: Separate redirector-sync service for complex config management
-- **Observable**: Stats endpoints, structured logging with rotation
+- **Observable**: Prometheus metrics, traces, statistics, structured logging with rotation
+- **Safe defaults**: Requests cannot change where a redirect leads; the management API is local until authentication is set up
 
 ## Components
 
@@ -50,11 +51,18 @@ Built by a DevOps/Platform Engineer with an emphasis on **decentralized configur
 
 ## Quick Start
 
+```bash
+docker run -p 8080:8080 ghcr.io/platformnerds/the-redirector:1.0.0
+curl -I http://localhost:8080/old-home
+```
+
+Upgrading from 0.x? See [Migrating to 1.0](CHANGELOG.md#migrating-from-0x).
+
 ### Build
 
 ```bash
-# Build all binaries
-go build ./...
+# Build all binaries into bin/
+make build-all
 
 # Or build individually
 go build -o bin/redirector ./cmd/redirector
@@ -90,7 +98,7 @@ curl -I http://localhost:8080/old-home
 
 ```bash
 redirector                 # Start the server
-redirector sync            # Trigger config reload
+redirector sync            # Make a running server read its config again
 redirector version         # Show version
 redirector help            # Show help
 ```
@@ -144,7 +152,7 @@ Short-form rules are also supported for managing large rule sets:
 ```yaml
 rules:
   - /old -> https://new.com
-  - /blog/* -> https://blog.example.com/ [301, preserve_path]
+  - /blog/ -> https://blog.example.com/ [301, preserve_path]
   - ^/product/(\d+)$ -> https://shop.example.com/item/$1 [302]
 ```
 
@@ -172,7 +180,7 @@ For full details, see the Host Allowlist section in **[docs/RULE_TYPES.md](docs/
 
 ## Management API
 
-The management API runs on a separate port (default: 8081) with health checks, stats, config inspection, and Prometheus metrics.
+The management API listens on `127.0.0.1:8081` with health checks, stats, versions, and Prometheus metrics. Other addresses require authentication.
 
 ```bash
 curl http://localhost:8081/health        # Liveness probe
@@ -184,78 +192,22 @@ curl -X POST http://localhost:8081/api/v1/reload  # Trigger reload
 
 For all endpoints, Prometheus metrics, and authentication details, see **[docs/MANAGEMENT_API.md](docs/MANAGEMENT_API.md)**.
 
-### Prometheus Metrics
-
-Both the redirector and redirector-sync expose a `/metrics` endpoint in Prometheus text format.
-
-**Scrape the redirector:**
-
-```yaml
-# prometheus.yml
-scrape_configs:
-  - job_name: redirector
-    static_configs:
-      - targets: ['localhost:8081']
-
-  - job_name: redirector-sync
-    static_configs:
-      - targets: ['localhost:9090']  # webhook server port
-```
-
-**Verify locally:**
-
-```bash
-# Redirector metrics
-curl -s http://localhost:8081/metrics | head -20
-
-# Key metrics to watch:
-#   redirector_requests_total           - request volume by status/rule
-#   redirector_request_duration_seconds - latency histogram (p50/p99)
-#   redirector_requests_in_flight       - current concurrency
-#   redirector_config_rules_count       - loaded rules
-#   redirector_rate_limited_total       - rate-limited requests by scope
-#   redirector_host_rejected_total      - DDoS-rejected requests
-#   redirector_build_info              - version/commit for deploy tracking
-#   redirector_uptime_seconds          - process uptime
-#   redirector_config_info             - current config version/hash
-#   process_*  / go_*                  - standard Go runtime metrics
-```
-
-**Syncer metrics** (available when webhook server is enabled):
-
-```bash
-curl -s http://localhost:9090/metrics | head -20
-
-# Key metrics:
-#   redirector_sync_sync_total              - sync success/failure count
-#   redirector_sync_last_sync_success       - 1 if last sync OK, 0 if failed
-#   redirector_sync_fetch_duration_seconds  - source fetch latency
-#   redirector_sync_push_total              - push success/failure per target
-#   redirector_sync_lint_errors_total       - config validation failures
-```
-
-**Example Grafana alert** (PromQL):
+Both services have Prometheus metrics at `/metrics`: the redirector on the management
+port, `redirector-sync` on its monitoring address (`127.0.0.1:8083`). For example:
 
 ```promql
-# Alert if no successful sync in 10 minutes
-time() - redirector_sync_last_sync_timestamp_seconds > 600
-  and redirector_sync_last_sync_success == 0
+# No successful sync for a while
+redirector_sync_last_sync_success == 0
 
-# Alert on high error rate
-rate(redirector_requests_total{status="5xx"}[5m])
-  / rate(redirector_requests_total[5m]) > 0.01
-
-# Alert on rate limiting
-rate(redirector_rate_limited_total[5m]) > 0
+# Share of errors
+sum(rate(redirector_requests_total{status="5xx"}[5m])) / sum(rate(redirector_requests_total[5m]))
 ```
-
-For the full metrics reference, see **[docs/MANAGEMENT_API.md](docs/MANAGEMENT_API.md)**.
 
 ---
 
 ## redirector-sync
 
-Separate service for pulling configuration from multiple sources (S3, GitHub, GitLab, Azure Blob, GCS, Consul, etcd, HTTP, AWS Parameter Store, AWS Secrets Manager) with failover, multi-team merging, and integrated config linting.
+Separate service for pulling configuration from multiple sources (S3, GitHub, GitLab, Azure Blob, GCS, Consul, etcd, HTTP, AWS Parameter Store, AWS Secrets Manager) with failover, multi-team merging, signed webhooks and config linting. It pushes the rules to redirectors or writes them to a file.
 
 ```bash
 ./redirector-sync --config syncer.yaml           # Continuous sync
@@ -287,7 +239,11 @@ For keyboard shortcuts and full details, see **[docs/TUI.md](docs/TUI.md)**.
 
 ## Deployment
 
-Docker, Kubernetes, and performance tuning guides are available in **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
+```bash
+helm install redirector oci://ghcr.io/platformnerds/charts/the-redirector --version 1.0.0
+```
+
+For Docker, Kubernetes, proxies and tuning, see **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. Please report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -302,10 +258,10 @@ Docker, Kubernetes, and performance tuning guides are available in **[docs/DEPLO
 | [TUI](docs/TUI.md) | Live monitoring dashboard |
 | [Deployment](docs/DEPLOYMENT.md) | Docker, Kubernetes, performance tuning |
 | [Architecture](docs/ARCHITECTURE.md) | Internal design and data flow |
-| [Features](docs/FEATURES.md) | Feature overview and design decisions |
+| [Features](docs/FEATURES.md) | What is supported and what is not |
 | [GitHub Integration](docs/GITHUB_INTEGRATION.md) | GitHub App and PAT setup |
 | [Load Testing](docs/LOAD_TESTING.md) | Load testing methodology |
-| [Performance](docs/PERFORMANCE.md) | Benchmark results |
+| [Performance](docs/PERFORMANCE.md) | How to run benchmarks |
 
 ---
 
@@ -318,14 +274,18 @@ the-redirector/
 │   ├── redirector-sync/     # Config sync + lint service
 │   └── redirector-tui/      # Live monitoring TUI
 ├── internal/
-│   ├── config/              # YAML parsing, validation
-│   ├── router/              # Radix tree + regex routing
-│   ├── server/              # fasthttp server
-│   ├── stats/               # Ring buffer stats
+│   ├── config/              # Loading, validation, destinations
+│   ├── router/              # Matching
+│   ├── server/              # Redirects and management API
+│   ├── auth/, ratelimit/, clientip/
+│   ├── stats/, metrics/, tracing/, logging/, versioning/
+│   ├── watcher/             # Reload on file changes
+│   ├── syncer/              # Merging and delivery
 │   ├── lint/                # Linting rules
-│   ├── logging/             # Log rotation
 │   └── providers/           # Config sources (file, http, github, gitlab, s3, etc.)
-├── pkg/redirect/            # Public types
+├── charts/the-redirector/   # Helm chart
+├── examples/                # Short-form rules, multi-team sync
+├── test/                    # End-to-end, chart, integration and load tests
 ├── config.yaml              # Sample configuration
 ├── syncer.yaml              # Sample syncer configuration
 └── docs/                    # Additional documentation
@@ -368,32 +328,14 @@ Integration tests run against real services using free emulators:
 | etcd | Official Docker image |
 
 ```bash
-make integration-up      # Start test infrastructure
-make integration-test    # Run integration tests
-make integration-down    # Stop test infrastructure
+make integration-test    # Start the emulators, run the tests, stop the emulators
 ```
 
 ---
 
 ## Roadmap
 
-See [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for detailed status.
-
-**Completed:**
-- Prometheus metrics endpoint
-- Hot reload with fsnotify
-- Full AWS S3/Parameter Store/Secrets Manager integration
-- Azure Blob, GCP Cloud Storage, Consul, etcd integrations
-- GitHub integration (PAT + GitHub App JWT auth, release/branch/tag strategies, tag pattern matching)
-- GitLab integration (PAT, OAuth2 with auto token refresh, release/branch/tag strategies, tag pattern matching)
-- HTTP/HTTPS endpoint provider (bearer/basic auth, ETag caching, custom headers)
-- OpenTelemetry tracing
-- Load testing infrastructure
-- redirector-sync (formerly config-syncer) refactored to use provider Registry (no duplicate source implementations)
-- Comprehensive test coverage across all providers (unit + integration)
-
-**Upcoming:**
-- Multi-tenancy support
+See [ROADMAP.md](ROADMAP.md) for plans and [CHANGELOG.md](CHANGELOG.md) for releases.
 
 ---
 

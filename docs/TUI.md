@@ -15,8 +15,11 @@ Live monitoring dashboard with an htop-style interface for real-time request deb
 # Connect to remote server
 ./redirector-tui --url http://redirector.internal:8081
 
+# With an API key that has the stats:read and read permissions
+REDIRECTOR_API_KEY=... ./redirector-tui --url http://redirector.internal:8081
+
 # With redirector-sync for multi-team conflict view
-./redirector-tui --url http://redirector:8081 --syncer-url http://redirector-sync:8082
+./redirector-tui --url http://redirector:8081 --syncer-url http://redirector-sync:8083
 ```
 
 ## CLI Flags
@@ -24,7 +27,9 @@ Live monitoring dashboard with an htop-style interface for real-time request deb
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-url` | `http://localhost:8081` | Management API base URL |
-| `-syncer-url` | (none) | Config syncer status URL for multi-team view |
+| `-api-key` | `$REDIRECTOR_API_KEY` | API key, if the redirector requires one |
+| `-syncer-url` | (none) | Monitoring URL of `redirector-sync`, for the multi-team view |
+| `-syncer-token` | `$REDIRECTOR_SYNCER_TOKEN` | Monitoring token of `redirector-sync` |
 
 ---
 

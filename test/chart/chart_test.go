@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -156,5 +157,32 @@ func TestUnsafeValuesAreRefused(t *testing.T) {
 		if _, failure := render(t, values); !strings.Contains(failure, want) {
 			t.Errorf("%s: error %q, want %q", values, failure, want)
 		}
+	}
+}
+
+// The values in the deployment guide have to work.
+func TestDocumentedValues(t *testing.T) {
+	guide, err := os.ReadFile("../../docs/DEPLOYMENT.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEPLOY_API_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("METRICS_API_KEY", "fedcba9876543210fedcba9876543210")
+	n := 0
+	for _, block := range regexp.MustCompile("(?ms)^```yaml\n(.*?)^```").FindAllSubmatch(guide, -1) {
+		if !regexp.MustCompile("(?m)^config:").Match(block[1]) {
+			continue
+		}
+		n++
+		objects, failure := render(t, string(block[1]))
+		if failure != "" {
+			t.Fatal(failure)
+		}
+		if cfg := load(t, objects); len(cfg.Rules) != 1 {
+			t.Errorf("rules %+v", cfg.Rules)
+		}
+	}
+	if n != 2 {
+		t.Errorf("found %d examples, want 2", n)
 	}
 }

@@ -6,7 +6,7 @@ Thank you for your interest in contributing! This guide will help you get starte
 
 ### Prerequisites
 
-- Go 1.25 or later
+- Go 1.27 or later
 - Docker (optional, for container builds)
 - k6 (optional, for load testing)
 - golangci-lint (optional, for linting)
@@ -15,7 +15,7 @@ Thank you for your interest in contributing! This guide will help you get starte
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/the-redirector.git
+git clone https://github.com/PlatformNerds/the-redirector.git
 cd the-redirector
 
 # Install dependencies
@@ -54,8 +54,9 @@ package providers
 import (
 	"context"
 	"fmt"
+	"time"
 
-	"github.com/your-org/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func init() {
@@ -63,106 +64,70 @@ func init() {
 	Registry.Register("mycloud", NewMyCloudSource)
 }
 
+// MyCloudSourceConfig is the source's "config" section in syncer.yaml.
+type MyCloudSourceConfig struct {
+	Bucket       string        `yaml:"bucket"`
+	Key          string        `yaml:"key"`
+	PollInterval time.Duration `yaml:"poll_interval"`
+}
+
 // MyCloudSource reads configuration from MyCloud storage.
 type MyCloudSource struct {
-	bucket  string
-	key     string
-	client  *mycloud.Client
-	options SourceOptions
+	cfg    MyCloudSourceConfig
+	client *mycloud.Client
 }
 
 // NewMyCloudSource creates a new MyCloud configuration source.
 func NewMyCloudSource(cfg map[string]interface{}) (Source, error) {
-	bucket, ok := cfg["bucket"].(string)
-	if !ok || bucket == "" {
-		return nil, fmt.Errorf("mycloud source requires 'bucket' configuration")
+	c := MyCloudSourceConfig{PollInterval: time.Minute}
+	// Reports unknown keys and wrong types.
+	if err := decodeConfig("mycloud", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	key, ok := cfg["key"].(string)
-	if !ok || key == "" {
-		return nil, fmt.Errorf("mycloud source requires 'key' configuration")
+	if err := required("mycloud", "bucket", c.Bucket); err != nil {
+		return nil, err
 	}
-
-	// Initialize your client
 	client, err := mycloud.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("creating mycloud client: %w", err)
 	}
-
-	return &MyCloudSource{
-		bucket:  bucket,
-		key:     key,
-		client:  client,
-		options: DefaultSourceOptions(),
-	}, nil
+	return &MyCloudSource{cfg: c, client: client}, nil
 }
 
 // Name returns the source type identifier.
-func (s *MyCloudSource) Name() string {
-	return "mycloud"
-}
+func (s *MyCloudSource) Name() string { return "mycloud" }
 
 // Fetch retrieves the configuration from MyCloud.
 func (s *MyCloudSource) Fetch(ctx context.Context) (*config.Config, error) {
-	// Implement fetch logic
-	data, err := s.client.GetObject(ctx, s.bucket, s.key)
+	body, err := s.client.GetObject(ctx, s.cfg.Bucket, s.cfg.Key)
 	if err != nil {
 		return nil, fmt.Errorf("fetching from mycloud: %w", err)
 	}
-
-	// Parse the configuration
-	cfg, err := config.ParseYAML(data)
+	defer body.Close()
+	data, err := readLimited(body)
 	if err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
+		return nil, err
 	}
-
-	return cfg, nil
+	// For remote content. It does not expand environment variables; never use
+	// config.Load here.
+	return config.ParseBytes(data)
 }
 
-// Watch returns a channel for config updates.
-// Return nil if your source doesn't support watching.
+// Watch returns a channel that receives changed configurations.
 func (s *MyCloudSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
-	// Option 1: Return nil if watching not supported
-	// return nil, nil
-
-	// Option 2: Implement polling-based watching
-	updates := make(chan *config.Config, 1)
-	go func() {
-		ticker := time.NewTicker(s.options.PollInterval)
-		defer ticker.Stop()
-		defer close(updates)
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				cfg, err := s.Fetch(ctx)
-				if err == nil {
-					updates <- cfg
-				}
-			}
-		}
-	}()
-	return updates, nil
+	return pollForChanges(ctx, s.Name(), s.cfg.PollInterval, s.Fetch), nil
 }
 
-// SupportsWatch returns whether this source supports real-time updates.
-func (s *MyCloudSource) SupportsWatch() bool {
-	return true // or false if only polling
-}
+// SupportsWatch returns whether Watch works.
+func (s *MyCloudSource) SupportsWatch() bool { return true }
 
-// Validate checks if the source is properly configured.
+// Validate checks that the source can be reached.
 func (s *MyCloudSource) Validate(ctx context.Context) error {
-	// Check if we can access the bucket/key
-	_, err := s.client.HeadObject(ctx, s.bucket, s.key)
-	return err
+	return s.client.HeadObject(ctx, s.cfg.Bucket, s.cfg.Key)
 }
 
-// Close releases resources.
-func (s *MyCloudSource) Close() error {
-	return s.client.Close()
-}
+// Close releases resources. It may be called more than once.
+func (s *MyCloudSource) Close() error { return s.client.Close() }
 ```
 
 ### 2. Write Tests
@@ -201,16 +166,8 @@ func TestMyCloudSource_Fetch(t *testing.T) {
 
 ### 3. Add Documentation
 
-Update the README to document your new source:
-
-```yaml
-# Example configuration
-sources:
-  - type: mycloud
-    bucket: my-config-bucket
-    key: redirects/config.yaml
-    region: us-east-1
-```
+Describe the settings in `docs/CONFIGURATION.md`, and add an example to
+`docs/SYNCER.md`. A test loads all YAML examples in the documentation.
 
 ### 4. Submit a Pull Request
 
@@ -284,7 +241,29 @@ go test -v ./internal/providers/
 
 # Run benchmarks
 make bench
+
+# Run integration tests against emulators (needs Docker)
+make integration-test
 ```
+
+If a port is in use, set another one, for example `CONSUL_PORT=18500`. The names are
+in `test/integration/docker-compose.yml`. The tests of the Helm chart are skipped if
+`helm` is not installed.
+
+## Releasing
+
+Merging to `main` does not release anything. Pushing a version tag does.
+
+1. Set the version, without `v`, in `VERSION` and in both `version` and `appVersion`
+   of `charts/the-redirector/Chart.yaml`, and add a section to `CHANGELOG.md`. Check
+   with `./scripts/release-version.sh v1.2.3`.
+2. Merge this to `main` and wait for CI and the integration tests.
+3. Tag the merged commit: `git tag -a v1.2.3 -m v1.2.3 && git push origin v1.2.3`
+
+The release workflow checks the versions and that the tag is on `main`, runs the
+tests, and then publishes the image, the chart and finally the GitHub release. If it
+fails, start it again by hand with the same tag. Pre-releases such as `v1.2.3-rc.1`
+do not change `latest` or the other general image tags.
 
 ## Questions?
 

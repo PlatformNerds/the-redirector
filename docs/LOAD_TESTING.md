@@ -297,6 +297,8 @@ export default function () {
 
 ### Target Metrics
 
+These numbers are goals from the design, not measurements of a release.
+
 | Metric | Baseline | Target | Critical |
 |--------|----------|--------|----------|
 | Throughput (exact match) | 100k req/s | 150k req/s | 50k req/s |
@@ -328,55 +330,9 @@ export default function () {
 
 ### GitHub Actions Workflow
 
-```yaml
-# .github/workflows/performance.yml
-name: Performance Tests
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
-jobs:
-  load-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Build
-        run: make build
-
-      - name: Start server
-        run: |
-          ./redirector --config test/fixtures/load-test-config.yaml &
-          sleep 5
-
-      - name: Install k6
-        run: |
-          sudo gpg -k
-          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
-          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
-          sudo apt-get update
-          sudo apt-get install k6
-
-      - name: Run load tests
-        run: k6 run --out json=results.json test/load/sustained-load.js
-
-      - name: Check thresholds
-        run: |
-          # k6 exits with non-zero if thresholds fail
-          if [ $? -ne 0 ]; then
-            echo "Performance regression detected!"
-            exit 1
-          fi
-
-      - name: Upload results
-        uses: actions/upload-artifact@v4
-        with:
-          name: load-test-results
-          path: results.json
-```
+`.github/workflows/benchmark.yml` compares Go benchmarks and runs a k6 smoke test
+for pull requests that touch the router or server. Longer scenarios can be started
+by hand; see [PERFORMANCE.md](PERFORMANCE.md#github-actions-integration).
 
 ### Local Performance Testing
 
