@@ -76,8 +76,9 @@ sources:
   - name: platform
     type: file
     prefix: "platform"
-    priority: 100  # Highest: wins if conflict_resolution is "priority"
-    # No allowed_paths = can define rules for any path
+    priority: 100  # Highest: no other team can override its rules
+    # No allowed_paths = can define rules for any path. Rules here always win over
+    # those of the other teams, so do not put a catch-all such as /** here.
     config:
       path: /etc/redirector/platform-rules.yaml
 

@@ -36,7 +36,7 @@ func New(rules []config.Rule) (*Router, error) {
 	for i := range sorted {
 		sorted[i].Match.Host = config.NormalizeHost(sorted[i].Match.Host)
 	}
-	slices.SortStableFunc(sorted, compareRules)
+	slices.SortStableFunc(sorted, func(a, b config.Rule) int { return Compare(&a, &b) })
 
 	for i := range sorted {
 		rule := &sorted[i]
@@ -62,9 +62,9 @@ func New(rules []config.Rule) (*Router, error) {
 	return r, nil
 }
 
-// compareRules orders rules by the documented precedence. Config order is kept
-// by the stable sort.
-func compareRules(a, b config.Rule) int {
+// Compare returns a negative number if a takes precedence over b for a request
+// that both match, a positive one if b does, and 0 if their order decides.
+func Compare(a, b *config.Rule) int {
 	return cmp.Or(
 		cmp.Compare(b.Priority, a.Priority),
 		cmp.Compare(typeRank(a.Match.Type), typeRank(b.Match.Type)),
@@ -86,7 +86,7 @@ func hostRank(host string) int {
 	return 0
 }
 
-func prefixLen(r config.Rule) int {
+func prefixLen(r *config.Rule) int {
 	if r.Match.Type == config.MatchTypePrefix {
 		return len(r.Match.Path)
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp/syntax"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +13,8 @@ import (
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
 	"github.com/PlatformNerds/the-redirector/internal/lint"
+	"github.com/PlatformNerds/the-redirector/internal/overlap"
+	"github.com/PlatformNerds/the-redirector/internal/router"
 )
 
 // MergeReport describes the result of combining the sources.
@@ -37,11 +38,13 @@ type SourceContribution struct {
 	Error     string    `json:"error,omitempty"`
 }
 
-// MergeConflict is a path that more than one source defines.
+// MergeConflict is a path that more than one source claims. The first source
+// and rule are the ones that win.
 type MergeConflict struct {
 	Path       string   `json:"path"`
 	Sources    []string `json:"sources"`
 	RuleIDs    []string `json:"rule_ids"`
+	Reason     string   `json:"reason"`
 	Resolution string   `json:"resolution,omitempty"`
 }
 
@@ -223,26 +226,28 @@ func (s *Syncer) byPriority() []int {
 }
 
 // merge combines the configs, which are indexed like the sources and nil for
-// unused ones. The first source to claim a path keeps it, so the order of
-// processing implements the conflict resolution.
+// unused ones. Sources are processed in the order in which they win, so the
+// first rule for a path keeps it.
 func (s *Syncer) merge(configs []*config.Config, report *MergeReport) (*config.Config, error) {
 	order := s.byPriority()
 	if s.cfg.Merge.ConflictResolution == ConflictFirst {
 		slices.Sort(order)
 	}
-
-	type claim struct {
-		source int
-		ruleID string
+	// equal reports whether neither source is above the other.
+	equal := func(a, b int) bool {
+		return a == b || (s.cfg.Merge.ConflictResolution != ConflictFirst && s.sourceConfigs[a].Priority == s.sourceConfigs[b].Priority)
 	}
-	claims := map[string]claim{}
-	merged := &config.Config{Version: "1.0", Rules: []config.Rule{}}
+
+	type owned struct {
+		rule   config.Rule
+		source int
+	}
+	var rules []owned
 	for _, i := range order {
 		if configs[i] == nil {
 			continue
 		}
 		src := s.sourceConfigs[i]
-		var ids []string
 		for _, rule := range configs[i].Rules {
 			if src.Prefix != "" {
 				rule.ID = src.Prefix + "/" + rule.ID
@@ -252,95 +257,143 @@ func (s *Syncer) merge(configs []*config.Config, report *MergeReport) (*config.C
 					"Source %q rule %q path %q not in allowed paths, skipped", src.Name, rule.ID, rule.Match.Path+rule.Match.Pattern))
 				continue
 			}
-			key, label := conflictKey(&rule)
-			if existing, taken := claims[key]; taken && existing.source != i {
-				winner := s.sourceConfigs[existing.source].Name
-				conflict := MergeConflict{
-					Path:    label,
-					Sources: []string{winner, src.Name},
-					RuleIDs: []string{existing.ruleID, rule.ID},
-				}
-				if s.cfg.Merge.ConflictResolution != ConflictError {
-					conflict.Resolution = fmt.Sprintf("resolved by %s (source %q wins)", s.cfg.Merge.ConflictResolution, winner)
-				}
-				report.Conflicts = append(report.Conflicts, conflict)
-				continue
-			} else if !taken {
-				claims[key] = claim{i, rule.ID}
-			}
-			merged.Rules = append(merged.Rules, rule)
-			ids = append(ids, rule.ID)
+			rules = append(rules, owned{rule, i})
 		}
-		for j := range report.Sources {
-			if report.Sources[j].Name == src.Name {
-				report.Sources[j].RuleIDs = ids
+	}
+
+	// IDs have to be unique. Sources without a prefix, or with the same one,
+	// can use the same ID, which is then qualified with the source's name.
+	count := make(map[string]int, len(rules))
+	for _, r := range rules {
+		count[r.rule.ID]++
+	}
+	used := make(map[string]bool, len(rules))
+	for id, n := range count {
+		used[id] = n == 1
+	}
+	for i := range rules {
+		r := &rules[i].rule
+		if count[r.ID] == 1 {
+			continue
+		}
+		base := s.sourceConfigs[rules[i].source].Name + "/" + r.ID
+		r.ID = base
+		for n := 2; used[r.ID]; n++ {
+			r.ID = fmt.Sprintf("%s-%d", base, n)
+		}
+		used[r.ID] = true
+	}
+
+	merged := &config.Config{Version: "1.0", Rules: []config.Rule{}}
+	var sources []int // of the merged rules
+	index := overlap.NewIndex()
+	ids := map[string][]string{}
+	for i := range rules {
+		rule, source := &rules[i].rule, rules[i].source
+		shape := overlap.Of(rule)
+		winner := -1 // position of the first conflicting rule
+		consider := func(j int) {
+			if sources[j] != source && (winner < 0 || j < winner) && conflicting(index.Get(j), shape, equal(sources[j], source)) {
+				winner = j
 			}
 		}
+		index.Covering(shape, consider)
+		if len(sources) > 0 && equal(sources[len(sources)-1], source) {
+			index.CoveredBy(shape, consider)
+		}
+		if winner >= 0 {
+			report.Conflicts = append(report.Conflicts, s.conflict(index.Get(winner).Rule, sources[winner], rule, source))
+			continue
+		}
+		index.Add(shape)
+		merged.Rules = append(merged.Rules, *rule)
+		sources = append(sources, source)
+		name := s.sourceConfigs[source].Name
+		ids[name] = append(ids[name], rule.ID)
+	}
+	for j := range report.Sources {
+		report.Sources[j].RuleIDs = ids[report.Sources[j].Name]
 	}
 
 	if s.cfg.Merge.ConflictResolution == ConflictError && len(report.Conflicts) > 0 {
 		first := report.Conflicts[0]
-		return nil, fmt.Errorf("merge failed: %d path conflicts detected, first: %s (%s)",
-			len(report.Conflicts), first.Path, strings.Join(first.RuleIDs, ", "))
+		return nil, fmt.Errorf("merge failed: %d path conflicts detected, first: %s (%s): %s",
+			len(report.Conflicts), first.Path, strings.Join(first.RuleIDs, ", "), first.Reason)
 	}
+	rankPriorities(merged.Rules, sources, equal)
 	return merged, nil
 }
 
-// conflictKey identifies what a rule matches, and names it for the report.
-func conflictKey(rule *config.Rule) (key, label string) {
-	label = rule.Match.Path
-	if label == "" {
-		label = rule.Match.Pattern
+// conflicting reports whether two teams compete for a path. a belongs to the
+// source that wins. A specific rule and a broader one that includes its path
+// can coexist if the specific one has the last word: always for a source of
+// higher priority, or by the router's precedence between equal sources.
+func conflicting(a, b overlap.Rule, equal bool) bool {
+	switch {
+	case a.SamePath(b):
+		return true
+	case !equal:
+		return a.Covers(b)
+	case a.Covers(b):
+		return router.Compare(a.Rule, b.Rule) < 0
+	default:
+		return b.Covers(a) && router.Compare(b.Rule, a.Rule) < 0
 	}
-	path := label
-	if rule.Match.Type == config.MatchTypePrefix && len(path) > 1 {
-		path = strings.TrimSuffix(path, "/")
-	}
-	host := strings.ToLower(rule.Match.Host)
-	if host != "" {
+}
+
+func (s *Syncer) conflict(winner *config.Rule, winnerSource int, loser *config.Rule, loserSource int) MergeConflict {
+	name := func(i int) string { return s.sourceConfigs[i].Name }
+	label := loser.Match.Path + loser.Match.Pattern
+	if host := config.NormalizeHost(loser.Match.Host); host != "" {
 		label = host + ":" + label
 	}
-	return string(rule.Match.Type) + "\x00" + host + "\x00" + path, label
+	c := MergeConflict{
+		Path:    label,
+		Sources: []string{name(winnerSource), name(loserSource)},
+		RuleIDs: []string{winner.ID, loser.ID},
+		Reason: fmt.Sprintf("%s %q of source %q and %s %q of source %q match the same requests",
+			winner.Match.Type, winner.Match.Path+winner.Match.Pattern, name(winnerSource),
+			loser.Match.Type, loser.Match.Path+loser.Match.Pattern, name(loserSource)),
+	}
+	if s.cfg.Merge.ConflictResolution != ConflictError {
+		c.Resolution = fmt.Sprintf("resolved by %s (source %q wins)", s.cfg.Merge.ConflictResolution, name(winnerSource))
+	}
+	return c
+}
+
+// rankPriorities makes the priority of the source count before the priority
+// of the rule, which is all that the redirector knows. That also settles
+// overlaps that cannot be detected, such as those of two regular expressions.
+// The priorities are renumbered if the rules come from unequal sources.
+func rankPriorities(rules []config.Rule, sources []int, equal func(a, b int) bool) {
+	next := 0
+	for end := len(rules); end > 0; { // from the lowest source up
+		start := end - 1
+		for start > 0 && equal(sources[start-1], sources[end-1]) {
+			start--
+		}
+		if start == 0 && end == len(rules) {
+			return
+		}
+		var priorities []int
+		for _, rule := range rules[start:end] {
+			priorities = append(priorities, rule.Priority)
+		}
+		slices.Sort(priorities)
+		priorities = slices.Compact(priorities)
+		for i := start; i < end; i++ {
+			at, _ := slices.BinarySearch(priorities, rules[i].Priority)
+			rules[i].Priority = next + at
+		}
+		next += len(priorities)
+		end = start
+	}
 }
 
 // pathAllowed reports whether everything the rule can match lies below one of
 // the allowed paths. If that cannot be established, the answer is no.
 func pathAllowed(allowed []string, rule *config.Rule) bool {
-	if len(allowed) == 0 {
-		return true
-	}
-	return slices.ContainsFunc(allowed, func(base string) bool {
-		below := strings.TrimRight(base, "/") + "/"
-		switch rule.Match.Type {
-		case config.MatchTypeRegex:
-			return strings.HasPrefix(regexLiteralPrefix(rule.Match.Pattern), below)
-		case config.MatchTypeGlob:
-			literal := rule.Match.Pattern
-			if i := strings.IndexAny(literal, "*?"); i >= 0 {
-				return strings.HasPrefix(literal[:i], below)
-			}
-			return config.PrefixMatches(base, literal)
-		default:
-			return config.PrefixMatches(base, rule.Match.Path)
-		}
-	})
-}
-
-// regexLiteralPrefix returns the text that every match of an anchored pattern
-// starts with.
-func regexLiteralPrefix(pattern string) string {
-	re, err := syntax.Parse(pattern, syntax.Perl)
-	if err != nil || re.Op != syntax.OpConcat || len(re.Sub) == 0 || re.Sub[0].Op != syntax.OpBeginText {
-		return ""
-	}
-	var prefix strings.Builder
-	for _, sub := range re.Sub[1:] {
-		if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 {
-			break
-		}
-		prefix.WriteString(string(sub.Rune))
-	}
-	return prefix.String()
+	return len(allowed) == 0 || slices.ContainsFunc(allowed, overlap.Of(rule).Below)
 }
 
 // LintSources fetches every source and returns its rules for a lint report.

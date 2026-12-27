@@ -130,7 +130,7 @@ func TestMerge_WhatCountsAsConflict(t *testing.T) {
 		conflict bool
 	}{
 		{"same prefix with and without slash", rule("a", "prefix", "/x"), rule("b", "prefix", "/x/"), true},
-		{"exact and prefix can coexist", rule("a", "exact", "/x"), rule("b", "prefix", "/x"), false},
+		{"exact and prefix on the same path", rule("a", "exact", "/x"), rule("b", "prefix", "/x"), true},
 		{"different hosts",
 			"- {id: a, match: {host: a.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n",
 			"- {id: b, match: {host: b.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n", false},

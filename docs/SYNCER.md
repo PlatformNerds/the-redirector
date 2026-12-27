@@ -59,7 +59,9 @@ targets:
 [examples/multi-team](../examples/multi-team) has a version that runs without any
 accounts.
 
-- Rule IDs are unique across teams because of the prefix.
+- Rule IDs are unique across teams because of the prefix. Without one, or with the same
+  one, an ID that two sources use is qualified with the name of the source, for example
+  `marketing/rule-1`.
 - A rule outside of a team's `allowed_paths` is left out, with a warning in the log and
   in `/status`. This includes regex and glob rules that could match other paths, so they
   must start with a fixed part, such as `^/promo/`.
@@ -72,9 +74,34 @@ accounts.
 
 | Mode | Behavior |
 |------|----------|
-| `error` | Fail the sync if teams define rules for the same path (default, safest) |
-| `priority` | The team with the higher `priority` wins |
-| `first` | The team listed first in `syncer.yaml` wins |
+| `error` | Fail the sync if there is a conflict (default, safest) |
+| `priority` | The team with the higher `priority` wins, and the other rule is left out |
+| `first` | The same, but the order in `syncer.yaml` counts instead of `priority` |
+
+**A team cannot override a team with a higher `priority`**, in any mode. If both have a
+rule for a request, the rule of the higher team handles it, whatever the match types
+and the priorities of the rules. The priority of a rule only counts within its source
+and between sources of equal priority. To achieve this, the syncer renumbers the
+priorities in the merged rules.
+
+Therefore, give the source with catch-all rules, such as `/**`, the *lowest* priority.
+
+It is a **conflict** if two teams have a rule
+
+- for the same path of the same host. The match type, letter case, port and a final dot
+  of the host, and a final `/` make no difference; or
+- where the one that wins includes everything that the other matches, for example the
+  prefix `/docs/` of the higher team and the exact path `/docs/faq` of the lower one.
+
+A broad rule of the lower team, such as a fallback for `/`, is not a conflict. Teams of
+equal priority may also combine a broad and a specific rule, as long as the specific
+one wins.
+
+Whether two regular expressions or globs match the same path cannot always be
+detected. The higher team wins then too, but no conflict is reported, and between teams
+of equal priority the priority of the rules decides. **`allowed_paths` is the boundary
+to rely on**: a team that has it cannot affect any other path. Set it for each team that
+should not be able to.
 
 ---
 
