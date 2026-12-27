@@ -1178,8 +1178,8 @@ func (s *Server) handleDebugConfig(ctx *fasthttp.RequestCtx) {
 	cfg.Version = s.cfg.Version
 	cfg.Server.Port = s.cfg.Server.Port
 	cfg.Server.ManagementPort = s.cfg.Server.ManagementPort
-	cfg.Server.ReadTimeout = s.cfg.Server.ReadTimeout
-	cfg.Server.WriteTimeout = s.cfg.Server.WriteTimeout
+	cfg.Server.ReadTimeout = s.cfg.Server.ReadTimeout.String()
+	cfg.Server.WriteTimeout = s.cfg.Server.WriteTimeout.String()
 	cfg.Server.MaxConnections = s.cfg.Server.MaxConnections
 
 	cfg.Defaults.StatusCode = s.cfg.Defaults.StatusCode

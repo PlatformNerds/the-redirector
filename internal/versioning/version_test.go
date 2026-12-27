@@ -224,3 +224,18 @@ func TestConfigChanges(t *testing.T) {
 		t.Errorf("Expected rule-1 modified, got %v", v2.Changes.RulesModified)
 	}
 }
+
+func TestHash_CoversRuleContentButNotSecrets(t *testing.T) {
+	mk := func(to, key string) *config.Config {
+		return &config.Config{
+			Auth:  &config.AuthConfig{APIKeys: []config.APIKeyConfig{{Key: key}}},
+			Rules: []config.Rule{{ID: "a", Match: config.Match{Path: "/a"}, Redirect: config.Redirect{To: to}}},
+		}
+	}
+	if Hash(mk("https://one/", "k")) == Hash(mk("https://two/", "k")) {
+		t.Error("hash ignores a changed destination")
+	}
+	if Hash(mk("https://one/", "k1")) != Hash(mk("https://one/", "k2")) {
+		t.Error("hash must not depend on secrets")
+	}
+}
