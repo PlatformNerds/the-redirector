@@ -189,3 +189,25 @@ func TestMerge_LintErrorOnlyAfterMergingNamesSources(t *testing.T) {
 		t.Errorf("error %v", err)
 	}
 }
+
+func TestMonitoring_WithoutTokenNeedsLocalHost(t *testing.T) {
+	for _, tt := range []struct {
+		host, token string
+		want        int
+	}{
+		{"localhost:8083", "", 200}, {"127.0.0.1:8083", "", 200}, {"[::1]:8083", "", 200},
+		{"rebind.example:8083", "", 403}, {"rebind.example", "0123456789abcdef", 200},
+	} {
+		s := build(t, twoSources(func(c *Config) { c.Monitoring.Token = tt.token }), &fakeSource{}, &fakeSource{})
+		for path, want := range map[string]int{"/status": tt.want, "/metrics": tt.want, "/health": 200} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest("GET", path, nil)
+			req.Host = tt.host
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+			s.monitoringHandler().ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Errorf("%s%s: %d, want %d", tt.host, path, rec.Code, want)
+			}
+		}
+	}
+}

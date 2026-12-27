@@ -17,6 +17,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
+
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 const (
@@ -99,7 +101,14 @@ func (s *Syncer) monitoringHandler() http.Handler {
 
 func requireToken(token string, next http.Handler) http.Handler {
 	if token == "" {
-		return next
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Otherwise a web page could use DNS rebinding to get here.
+			if !config.IsLoopbackHost(r.Host) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "without a token, the Host has to be localhost or a loopback address"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

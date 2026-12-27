@@ -54,11 +54,13 @@ section may only be in one file, unless the values are the same.
 | MaxConnections | int | `max_connections` | `0` | Concurrent connections (0 = the server library's limit of 262144) |
 | DrainDelay | duration | `drain_delay` | `5s` | How long `/ready` answers 503 before connections are closed on shutdown |
 
-The client's address is used for rate limits, statistics and `auth.allow_ips`.
-Without `trusted_proxies` it is the address of the connection. Otherwise it is the
-last entry of `X-Forwarded-For` that is not a trusted proxy.
+The client's address is used for rate limits and statistics. Without `trusted_proxies`
+it is the address of the connection. Otherwise it is the last entry of
+`X-Forwarded-For` that is not a trusted proxy. `auth.allow_ips` always uses the address
+of the connection.
 
-These settings take effect after a restart.
+`trusted_proxies` and `insecure_management` take effect with a reload, the other
+settings after a restart.
 
 ---
 
@@ -89,7 +91,7 @@ These settings take effect after a restart.
 | Enabled | bool | `enabled` | `false` | Enable management API authentication |
 | APIKeys | array | `api_keys` | `[]` | API key entries |
 | JWT | object | `jwt` | `null` | JWT authentication config |
-| AllowIPs | array | `allow_ips` | `[]` | Addresses or CIDR ranges with all permissions, without credentials |
+| AllowIPs | array | `allow_ips` | `[]` | Addresses or CIDR ranges with all permissions, without credentials. The address of the connection counts, never `X-Forwarded-For`, so listing a proxy gives full access to everybody behind it |
 | PublicMetrics | bool | `public_metrics` | `false` | Serve `/metrics` without credentials |
 
 #### API Keys (`auth.api_keys[]`)
@@ -128,7 +130,7 @@ tokens for other services.
 | ServiceName | string | `service_name` | `"the-redirector"` | Service name in traces |
 | Environment | string | `environment` | `""` | Deployment environment label |
 | SamplingRate | float | `sampling_rate` | `1.0` | Trace sampling rate (0.0–1.0) |
-| Insecure | bool | `insecure` | `true` | Use insecure connection (no TLS) |
+| Insecure | bool | `insecure` | `false` | Connect without TLS |
 
 ---
 
@@ -162,7 +164,7 @@ tokens for other services.
 |-------|------|----------|---------|-------------|
 | Level | string | `level` | `"info"` | Minimum log level: `debug`, `info`, `warn`, `error` |
 | Format | string | `format` | `"json"` | Log format: `json` or `console` |
-| File | object | `file` | `null` | Write to a file, with rotation, instead of standard error |
+| File | object | `file` | `null` | Also write to a file, as JSON and with rotation |
 
 #### File (`logging.file`)
 

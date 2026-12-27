@@ -3,6 +3,11 @@
 The management API listens on `127.0.0.1:8081`. Set `server.management_address`
 to reach it from elsewhere, which requires [authentication](#authentication).
 
+Without authentication, the `Host` of a request has to be `localhost` or a loopback
+address, or the answer is a 403. Otherwise a web page could read the API through your
+browser, with a DNS name that points to your machine. `/health` and `/ready` are
+exempt, and so is an instance with `server.insecure_management` on another address.
+
 Responses are JSON, apart from `/metrics` and profiles. Errors look like
 `{"error": "permission denied: write"}`.
 
@@ -40,7 +45,9 @@ See the `auth` section in [CONFIGURATION.md](CONFIGURATION.md#auth-auth).
   query string are not accepted, because URLs end up in logs.
 - **JWT**: `Authorization: Bearer <token>`. Needs an `exp` claim. Permissions are
   taken from the `permissions` list or the space-separated `scope`.
-- **IP allowlist**: these addresses have all permissions without credentials.
+- **IP allowlist**: these addresses have all permissions without credentials. Only the
+  address of the connection counts, not `X-Forwarded-For`. **Never list a proxy**: all
+  of its clients would have full access.
 
 ```bash
 curl -H "X-API-Key: $API_KEY" http://localhost:8081/api/v1/versions

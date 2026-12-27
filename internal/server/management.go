@@ -108,6 +108,12 @@ func (s *Server) handleManagement(ctx *fasthttp.RequestCtx) {
 	}
 
 	st := s.state.Load()
+	if !st.auth.IsEnabled() && !config.IsLoopbackHost(string(ctx.Request.Header.Host())) &&
+		(!st.cfg.Server.InsecureManagement || s.startCfg.Server.ManagementIsLoopback()) {
+		// Without credentials, a web page could use DNS rebinding to get here.
+		writeError(ctx, fasthttp.StatusForbidden, "without auth, the Host has to be localhost or a loopback address")
+		return
+	}
 	public := path == "/metrics" && st.cfg.Auth != nil && st.cfg.Auth.PublicMetrics
 	if !public && !authorize(ctx, st.auth, found.perm) {
 		return

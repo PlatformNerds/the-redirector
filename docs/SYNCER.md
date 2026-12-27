@@ -191,7 +191,8 @@ good version stays in place; or `lint_failed` with a 422 and the issues.
 ## Monitoring
 
 `/status`, `/metrics` and `/health` are served on `127.0.0.1:8083`. To reach them from
-elsewhere, set an address and a token, which clients send as a bearer token:
+elsewhere, set an address and a token, which clients send as a bearer token. Without a
+token, requests have to use `localhost` or a loopback address as the host name:
 
 ```yaml
 monitoring:

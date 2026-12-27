@@ -454,3 +454,34 @@ func TestStart_DrainsBeforeShutdown(t *testing.T) {
 		t.Errorf("still answering after shutdown: %d", got)
 	}
 }
+
+// A web page can point a DNS name of its own at 127.0.0.1 and then read the
+// API of a developer's machine. The Host header gives that away.
+func TestManagement_WithoutAuthNeedsLocalHost(t *testing.T) {
+	const open = "server: {management_address: %s, insecure_management: %t}\n"
+	for _, tt := range []struct {
+		name, yaml, host, key string
+		want                  int
+	}{
+		{"localhost", rules, "localhost:8081", "", 200},
+		{"IPv4", rules, "127.0.0.1:8081", "", 200},
+		{"IPv6", rules, "[::1]:8081", "", 200},
+		{"name", rules, "rebind.example:8081", "", 403},
+		{"similar name", rules, "localhost.example", "", 403},
+		{"flag on loopback", fmt.Sprintf(open, "127.0.0.1", true) + rules, "rebind.example", "", 403},
+		{"accepted risk", fmt.Sprintf(open, "0.0.0.0", true) + rules, "redirector:8081", "", 200},
+		{"auth", authYAML + rules, "redirector:8081", "k-admin", 200},
+	} {
+		s, _ := load(t, tt.yaml)
+		get := func(path string) int {
+			resp, _ := raw(t, s.handleManagement, "GET "+path+" HTTP/1.1\r\nHost: "+tt.host+"\r\nX-API-Key: "+tt.key+"\r\nConnection: close\r\n\r\n")
+			return resp.StatusCode
+		}
+		if got := get("/api/v1/rules"); got != tt.want {
+			t.Errorf("%s: %d, want %d", tt.name, got, tt.want)
+		}
+		if got := get("/health"); got != 200 {
+			t.Errorf("%s: health %d", tt.name, got)
+		}
+	}
+}
