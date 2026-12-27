@@ -65,9 +65,39 @@ Create the name of the service account to use
 Return the config map name
 */}}
 {{- define "the-redirector.configMapName" -}}
-{{- if .Values.config.existingConfigMap }}
-{{- .Values.config.existingConfigMap }}
+{{- if .Values.existingConfigMap }}
+{{- .Values.existingConfigMap }}
 {{- else }}
 {{- include "the-redirector.fullname" . }}
 {{- end }}
+{{- end }}
+
+{{/*
+The configuration file: .Values.config with the addresses set by the chart
+*/}}
+{{- define "the-redirector.config" -}}
+{{- $config := deepCopy .Values.config }}
+{{- $server := $config.server }}
+{{- $auth := $config.auth | default dict }}
+{{- if or (hasKey $server "management_address") (hasKey $server "health_address") }}
+{{- fail "config.server.management_address and health_address are set by the chart; use managementService.enabled and healthPort" }}
+{{- end }}
+{{- range $auth.api_keys }}
+{{- if not (regexMatch "^\\$\\{\\w+\\}$" (toString .key)) }}
+{{- fail (printf "config.auth.api_keys: the key of %q has to be a reference like ${NAME}, because the configuration is not secret" .name) }}
+{{- end }}
+{{- end }}
+{{- with $auth.jwt }}
+{{- if and .secret (not (regexMatch "^\\$\\{\\w+\\}$" (toString .secret))) }}
+{{- fail "config.auth.jwt.secret has to be a reference like ${NAME}, because the configuration is not secret" }}
+{{- end }}
+{{- end }}
+{{- if .Values.managementService.enabled }}
+{{- if not (or $auth.enabled $server.insecure_management) }}
+{{- fail "managementService.enabled needs config.auth.enabled" }}
+{{- end }}
+{{- $_ := set $server "management_address" "0.0.0.0" }}
+{{- end }}
+{{- $_ := set $server "health_address" (printf ":%v" .Values.healthPort) }}
+{{- toYaml $config }}
 {{- end }}

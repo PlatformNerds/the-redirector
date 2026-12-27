@@ -23,11 +23,11 @@ var (
 type Permission string
 
 const (
-	PermissionRead       Permission = "read"        // Read config, stats
-	PermissionWrite      Permission = "write"       // Modify config
+	PermissionRead       Permission = "read"        // Read config, rules, versions and audit log
+	PermissionWrite      Permission = "write"       // Push rules and roll back
 	PermissionReload     Permission = "reload"      // Trigger reload
 	PermissionAdmin      Permission = "admin"       // Full access
-	PermissionStatsRead  Permission = "stats:read"  // Read stats only
+	PermissionStatsRead  Permission = "stats:read"  // Read stats and metrics
 	PermissionStatsWrite Permission = "stats:write" // Enable/disable/reset stats
 )
 

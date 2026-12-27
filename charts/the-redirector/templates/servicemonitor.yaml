@@ -1,4 +1,7 @@
 {{- if .Values.serviceMonitor.enabled }}
+{{- if not .Values.managementService.enabled }}
+{{- fail "serviceMonitor.enabled needs managementService.enabled" }}
+{{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -18,4 +21,13 @@ spec:
       path: /metrics
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+      {{- with .Values.serviceMonitor.apiKeySecret }}
+      {{- if .name }}
+      authorization:
+        type: ApiKey
+        credentials:
+          name: {{ .name }}
+          key: {{ .key }}
+      {{- end }}
+      {{- end }}
 {{- end }}

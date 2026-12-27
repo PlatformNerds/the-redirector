@@ -1,0 +1,160 @@
+// Package chart renders the Helm chart and loads the configuration that comes
+// out. The tests need helm, or $HELM, and are skipped without it unless
+// REQUIRE_HELM is set.
+package chart
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/PlatformNerds/the-redirector/internal/config"
+)
+
+const chartDir = "../../charts/the-redirector"
+
+type object struct {
+	Kind     string `yaml:"kind"`
+	Metadata struct{ Name string }
+	Data     map[string]string `yaml:"data"`
+	Spec     yaml.Node         `yaml:"spec"`
+}
+
+// render returns the objects by "Kind/name", or the error output.
+func render(t *testing.T, values string) (map[string]object, string) {
+	t.Helper()
+	helm := os.Getenv("HELM")
+	if helm == "" {
+		helm = "helm"
+	}
+	if _, err := exec.LookPath(helm); err != nil {
+		if os.Getenv("REQUIRE_HELM") != "" {
+			t.Fatal(err)
+		}
+		t.Skip("helm is not installed")
+	}
+	cmd := exec.Command(helm, "template", "test", chartDir, "--values", "-")
+	cmd.Stdin = strings.NewReader(values)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, stderr.String()
+	}
+	objects := map[string]object{}
+	for dec := yaml.NewDecoder(bytes.NewReader(out)); ; {
+		var o object
+		if err := dec.Decode(&o); err == io.EOF {
+			return objects, ""
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		objects[o.Kind+"/"+o.Metadata.Name] = o
+	}
+}
+
+func load(t *testing.T, objects map[string]object) *config.Config {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(objects["ConfigMap/test-the-redirector"].Data["config.yaml"]), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+const exposed = `
+managementService: {enabled: true}
+networkPolicy: {managementFrom: [{podSelector: {}}]}
+serviceMonitor: {enabled: true, apiKeySecret: {name: prometheus-key, key: token}}
+secrets: {DEPLOY_KEY: "0123456789abcdef0123456789abcdef"}
+config:
+  server: {trusted_proxies: [10.0.0.0/8]}
+  auth:
+    enabled: true
+    api_keys: [{name: deploy, key: "${DEPLOY_KEY}", permissions: [write]}]
+  rate_limit: {enabled: true, per_ip_rps: 100, per_ip_burst: 200}
+  rules:
+    - {id: a, match: {type: regex, pattern: "^/a/(.+)$"}, redirect: {to: "https://example.com/$1"}}
+`
+
+func TestDefaults(t *testing.T) {
+	objects, failure := render(t, "")
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	cfg := load(t, objects)
+	if cfg.Server.ManagementAddress != "127.0.0.1" || cfg.Server.HealthAddress != ":8082" {
+		t.Errorf("server %+v", cfg.Server)
+	}
+	for _, name := range []string{"Service/test-the-redirector-management", "Secret/test-the-redirector"} {
+		if _, ok := objects[name]; ok {
+			t.Errorf("unexpected %s", name)
+		}
+	}
+	for _, name := range []string{"Service/test-the-redirector", "NetworkPolicy/test-the-redirector", "Deployment/test-the-redirector"} {
+		if _, ok := objects[name]; !ok {
+			t.Errorf("no %s", name)
+		}
+	}
+	if policy := text(t, objects["NetworkPolicy/test-the-redirector"]); strings.Contains(policy, "management") {
+		t.Errorf("the management port is open:\n%s", policy)
+	}
+}
+
+func text(t *testing.T, o object) string {
+	t.Helper()
+	b, err := yaml.Marshal(&o.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestExposedManagement(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	objects, failure := render(t, exposed)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	if strings.Contains(objects["ConfigMap/test-the-redirector"].Data["config.yaml"], key) {
+		t.Error("the key is in the ConfigMap")
+	}
+	t.Setenv("DEPLOY_KEY", key)
+	cfg := load(t, objects)
+	if cfg.Server.ManagementAddress != "0.0.0.0" || cfg.Auth.APIKeys[0].Key != key || cfg.Rules[0].Redirect.To != "https://example.com/$1" {
+		t.Errorf("config %+v", cfg)
+	}
+	if _, ok := objects["Service/test-the-redirector-management"]; !ok {
+		t.Error("no management service")
+	}
+	if policy := text(t, objects["NetworkPolicy/test-the-redirector"]); !strings.Contains(policy, "management") || !strings.Contains(policy, "podSelector: {}") {
+		t.Errorf("policy:\n%s", policy)
+	}
+	if monitor := text(t, objects["ServiceMonitor/test-the-redirector"]); !strings.Contains(monitor, "type: ApiKey") {
+		t.Errorf("monitor:\n%s", monitor)
+	}
+}
+
+func TestUnsafeValuesAreRefused(t *testing.T) {
+	for values, want := range map[string]string{
+		`managementService: {enabled: true}`:                                       "needs config.auth.enabled",
+		`serviceMonitor: {enabled: true}`:                                          "needs managementService.enabled",
+		`config: {server: {management_address: 0.0.0.0}}`:                          "set by the chart",
+		`config: {auth: {enabled: true, api_keys: [{name: a, key: literal}]}}`:     "has to be a reference",
+		`config: {auth: {enabled: true, jwt: {enabled: true, secret: "literal"}}}`: "has to be a reference",
+	} {
+		if _, failure := render(t, values); !strings.Contains(failure, want) {
+			t.Errorf("%s: error %q, want %q", values, failure, want)
+		}
+	}
+}
