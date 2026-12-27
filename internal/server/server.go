@@ -324,7 +324,9 @@ func (s *Server) reload(path, actor, origin string) (*versioning.ConfigVersion, 
 func (s *Server) warnIfRestartNeeded(cfg *config.Config) {
 	startup := func(c *config.Config) []any {
 		server := c.Server
-		server.TrustedProxies, server.InsecureManagement = nil, false // applied on reload
+		limit := server.ConnectionsPerIP()
+		server.MaxConnectionsPerIP = &limit
+		server.TrustedProxies, server.InsecureManagement, server.RequireRules = nil, false, false // applied on reload
 		return []any{server, c.Stats, c.Tracing, c.Logging}
 	}
 	if !reflect.DeepEqual(startup(cfg), startup(s.startCfg)) {
@@ -363,7 +365,7 @@ func (s *Server) Start(ctx context.Context) error {
 			WriteTimeout:       cfg.WriteTimeout,
 			IdleTimeout:        cfg.IdleTimeout,
 			Concurrency:        cfg.MaxConnections,
-			MaxConnsPerIP:      1000,
+			MaxConnsPerIP:      cfg.ConnectionsPerIP(),
 			MaxRequestsPerConn: 10000,
 			CloseOnShutdown:    true,
 		}},

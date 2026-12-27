@@ -42,9 +42,13 @@ The syncer is in the same image:
 
 ```bash
 docker run --entrypoint redirector-sync \
+  -e HEALTHCHECK_URL=http://127.0.0.1:8083/health \
   -v "$(pwd)/syncer.yaml:/etc/redirector/syncer.yaml:ro" \
   ghcr.io/platformnerds/the-redirector:1.0.0 -config /etc/redirector/syncer.yaml
 ```
+
+The health check of the image requests `HEALTHCHECK_URL`, by default
+`http://127.0.0.1:8081/health`. Change it together with `server.management_port`.
 
 ## Kubernetes with Helm
 
@@ -120,6 +124,10 @@ server:
   trusted_proxies: ["10.0.0.0/8"]
 ```
 
+This also removes the default limit of 1000 connections per address, which a proxy
+that connects for all visitors could reach. Without `trusted_proxies`, set
+`max_connections_per_ip` if many clients share an address.
+
 Only list proxies that you run. A client in one of these ranges can claim any
 address.
 
@@ -143,6 +151,6 @@ stats:
 ```
 
 Statistics are off by default. Logs go to standard error as JSON; to write a file
-with rotation instead, see `logging` in [CONFIGURATION.md](CONFIGURATION.md).
+with rotation as well, see `logging` in [CONFIGURATION.md](CONFIGURATION.md).
 
 For measuring, see [PERFORMANCE.md](PERFORMANCE.md).

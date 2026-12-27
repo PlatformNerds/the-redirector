@@ -26,6 +26,9 @@ func TestFromRequest(t *testing.T) {
 		{"garbage", "10.0.0.1", []string{"8.8.8.8, junk"}, "10.0.0.1"},
 		{"port", "10.0.0.1", []string{"203.0.113.9:5123"}, "203.0.113.9"},
 		{"ipv6", "fd00::1", []string{"[2001:db8::1]:443"}, "2001:db8::1"},
+		{"mapped address", "10.0.0.1", []string{"::ffff:203.0.113.9"}, "203.0.113.9"},
+		{"mapped address with port", "10.0.0.1", []string{"[::ffff:203.0.113.9]:5123"}, "203.0.113.9"},
+		{"mapped trusted proxy with port", "10.0.0.1", []string{"203.0.113.9, [::ffff:10.0.0.2]:80"}, "203.0.113.9"},
 		{"mapped peer", "::ffff:10.0.0.1", []string{"203.0.113.9"}, "203.0.113.9"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

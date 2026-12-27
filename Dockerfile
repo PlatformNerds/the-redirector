@@ -51,8 +51,11 @@ USER 1000:1000
 # 8080: redirects, 8081: management API
 EXPOSE 8080 8081
 
+# Set this if you change server.management_port, or run redirector-sync, which
+# has it on http://127.0.0.1:8083/health.
+ENV HEALTHCHECK_URL=http://127.0.0.1:8081/health
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["wget", "-q", "--spider", "http://127.0.0.1:8081/health"]
+    CMD wget -q --spider "$HEALTHCHECK_URL"
 
 ENTRYPOINT ["redirector"]
 CMD ["-config", "/etc/redirector/config.yaml"]

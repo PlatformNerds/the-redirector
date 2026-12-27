@@ -143,6 +143,13 @@ type ServerConfig struct {
 	IdleTimeout    time.Duration `yaml:"idle_timeout"`
 	MaxConnections int           `yaml:"max_connections"` // 0 uses the server library's default
 
+	// MaxConnectionsPerIP limits the connections of one address; 0 is no
+	// limit. See ConnectionsPerIP for the default.
+	MaxConnectionsPerIP *int `yaml:"max_connections_per_ip"`
+
+	// RequireRules lets /ready report 503 while there are no rules.
+	RequireRules bool `yaml:"require_rules"`
+
 	// DrainDelay is how long /ready reports 503 before connections are closed
 	// on shutdown.
 	DrainDelay *time.Duration `yaml:"drain_delay"`
@@ -392,7 +399,7 @@ func (c *Config) validateSettings() error {
 			return fmt.Errorf("server.%s: invalid port %d", name, port)
 		}
 	}
-	if s.MaxConnections < 0 || s.ReadTimeout < 0 || s.WriteTimeout < 0 || s.IdleTimeout < 0 || (s.DrainDelay != nil && *s.DrainDelay < 0) {
+	if s.MaxConnections < 0 || s.ConnectionsPerIP() < 0 || s.ReadTimeout < 0 || s.WriteTimeout < 0 || s.IdleTimeout < 0 || (s.DrainDelay != nil && *s.DrainDelay < 0) {
 		return errors.New("server: timeouts, delays and max_connections must not be negative")
 	}
 	if s.ManagementAddress != "" { // empty only in configs built in code
@@ -459,6 +466,18 @@ func (c *Config) validateSettings() error {
 		}
 	}
 	return nil
+}
+
+// ConnectionsPerIP returns the limit of connections per address. There is no
+// default limit with trusted proxies, which connect for all visitors.
+func (s ServerConfig) ConnectionsPerIP() int {
+	switch {
+	case s.MaxConnectionsPerIP != nil:
+		return *s.MaxConnectionsPerIP
+	case len(s.TrustedProxies) > 0:
+		return 0
+	}
+	return 1000
 }
 
 // ManagementIsLoopback reports whether only local processes can reach the

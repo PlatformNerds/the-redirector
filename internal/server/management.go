@@ -189,6 +189,10 @@ func (s *Server) handleHealthOnly(ctx *fasthttp.RequestCtx) {
 			writeJSON(ctx, fasthttp.StatusServiceUnavailable, map[string]string{"status": "draining"})
 			return
 		}
+		if cfg := s.Config(); cfg.Server.RequireRules && len(cfg.Rules) == 0 {
+			writeJSON(ctx, fasthttp.StatusServiceUnavailable, map[string]string{"status": "no rules"})
+			return
+		}
 		writeJSON(ctx, fasthttp.StatusOK, map[string]string{"status": "ready"})
 	default:
 		writeError(ctx, fasthttp.StatusNotFound, "not found")

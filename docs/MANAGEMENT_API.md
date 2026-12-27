@@ -14,7 +14,7 @@ Responses are JSON, apart from `/metrics` and profiles. Errors look like
 | Method and path | Permission | Purpose |
 |-----------------|------------|---------|
 | `GET /health` | none | The process runs |
-| `GET /ready` | none | 200, or 503 while shutting down |
+| `GET /ready` | none | 200, or 503 while shutting down, and without rules if `server.require_rules` is set |
 | `GET /metrics` | `stats:read` | [Prometheus metrics](#prometheus-metrics); public with `auth.public_metrics` |
 | `GET /api/v1/config` | `read` | Version label and number of rules |
 | `POST /api/v1/config` | `write` | [Replace the rules](#pushing-rules) |

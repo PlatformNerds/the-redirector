@@ -520,3 +520,76 @@ func TestApply_ForgetsRemovedRules(t *testing.T) {
 		t.Errorf("stats: %s", body)
 	}
 }
+
+// One address may only hold so many connections. Behind a proxy all of them
+// come from the same address, so there is no limit then unless it is set.
+func TestConnectionsPerIP(t *testing.T) {
+	for settings, want := range map[string]int{
+		"max_connections_per_ip: 2":                               2,
+		"max_connections_per_ip: 0":                               4,
+		"trusted_proxies: [127.0.0.1]":                            4,
+		"trusted_proxies: [127.0.0.1], max_connections_per_ip: 3": 3,
+	} {
+		t.Run(settings, func(t *testing.T) {
+			port := freePort(t)
+			s, _ := load(t, fmt.Sprintf("server: {port: %d, management_port: %d, drain_delay: 0s, %s}\n", port, freePort(t), settings)+rules)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- s.Start(ctx) }()
+			defer func() { cancel(); <-done }()
+
+			served := 0
+			for range 4 {
+				var conn net.Conn
+				var err error
+				for range 200 {
+					if conn, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				fmt.Fprint(conn, "GET /old HTTP/1.1\r\nHost: x\r\n\r\n")
+				if resp, err := http.ReadResponse(bufio.NewReader(conn), nil); err == nil && resp.StatusCode == 301 {
+					served++
+				}
+			}
+			if served != want {
+				t.Errorf("%d connections served, want %d", served, want)
+			}
+		})
+	}
+	for settings, want := range map[string]int{"{}": 1000, "{trusted_proxies: [10.0.0.0/8]}": 0} {
+		s, _ := load(t, "server: "+settings+"\n"+rules)
+		if got := s.startCfg.Server.ConnectionsPerIP(); got != want {
+			t.Errorf("%s: limit %d, want %d", settings, got, want)
+		}
+	}
+}
+
+// Started without rules and waiting for a push, an instance would answer
+// everything with a 404. require_rules keeps traffic away until then.
+func TestReady_RequireRules(t *testing.T) {
+	ready := func(s *Server) int { status, _ := api(t, s, "GET", "/ready", "", ""); return status }
+	s, _ := load(t, authYAML+"rules: []\n")
+	if got := ready(s); got != 200 {
+		t.Errorf("by default: %d", got)
+	}
+	s, _ = load(t, authYAML+"server: {require_rules: true}\nrules: []\n")
+	if got := ready(s); got != 503 {
+		t.Errorf("without rules: %d", got)
+	}
+	if status, _ := api(t, s, "GET", "/health", "", ""); status != 200 {
+		t.Errorf("health %d", status)
+	}
+	if status, body := api(t, s, "POST", "/api/v1/config", "k-write", pushedRule); status != 200 {
+		t.Fatalf("push: %d %s", status, body)
+	}
+	if got := ready(s); got != 200 {
+		t.Errorf("after a push: %d", got)
+	}
+}

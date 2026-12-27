@@ -52,6 +52,8 @@ section may only be in one file, unless the values are the same.
 | WriteTimeout | duration | `write_timeout` | `5s` | Time to write a response |
 | IdleTimeout | duration | `idle_timeout` | `120s` | Time an idle connection is kept |
 | MaxConnections | int | `max_connections` | `0` | Concurrent connections (0 = the server library's limit of 262144) |
+| MaxConnectionsPerIP | int | `max_connections_per_ip` | `1000`, or no limit with `trusted_proxies` | Concurrent connections from one address; more get a 429 (0 = no limit) |
+| RequireRules | bool | `require_rules` | `false` | `/ready` answers 503 while there are no rules. Useful if they are pushed |
 | DrainDelay | duration | `drain_delay` | `5s` | How long `/ready` answers 503 before connections are closed on shutdown |
 
 The client's address is used for rate limits and statistics. Without `trusted_proxies`
@@ -59,8 +61,9 @@ it is the address of the connection. Otherwise it is the last entry of
 `X-Forwarded-For` that is not a trusted proxy. `auth.allow_ips` always uses the address
 of the connection.
 
-`trusted_proxies` and `insecure_management` take effect with a reload, the other
-settings after a restart.
+`trusted_proxies`, `insecure_management` and `require_rules` take effect with a reload,
+the other settings after a restart. That includes the default of
+`max_connections_per_ip`, if the first proxy is added.
 
 ---
 
