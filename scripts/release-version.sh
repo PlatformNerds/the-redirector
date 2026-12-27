@@ -20,6 +20,7 @@ chart=charts/the-redirector/Chart.yaml
 grep -qx "version: $version" "$chart" || fail "version in $chart is not $version"
 grep -qx "appVersion: \"$version\"" "$chart" || fail "appVersion in $chart is not $version"
 grep -qF "## [$version]" CHANGELOG.md || fail "CHANGELOG.md has no section for $version"
+grep -qE "^## \[${version//./\\.}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || fail "the section for $version in CHANGELOG.md has no release date"
 
 # The newest stable tag that matches a pattern
 newest() { { git tag --list "$1"; echo "$tag"; } | grep -v -e - | sort -V | tail -1; }

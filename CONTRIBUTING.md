@@ -255,8 +255,8 @@ in `test/integration/docker-compose.yml`. The tests of the Helm chart are skippe
 Merging to `main` does not release anything. Pushing a version tag does.
 
 1. Set the version, without `v`, in `VERSION` and in both `version` and `appVersion`
-   of `charts/the-redirector/Chart.yaml`, and add a section to `CHANGELOG.md`. Check
-   with `./scripts/release-version.sh v1.2.3`.
+   of `charts/the-redirector/Chart.yaml`, and add a section to `CHANGELOG.md`
+   with the release date (`## [1.2.3] - 2026-01-31`). Check with `./scripts/release-version.sh v1.2.3`.
 2. Merge this to `main` and wait for CI and the integration tests.
 3. Tag the merged commit: `git tag -a v1.2.3 -m v1.2.3 && git push origin v1.2.3`
 
@@ -264,6 +264,18 @@ The release workflow checks the versions and that the tag is on `main`, runs the
 tests, and then publishes the image, the chart and finally the GitHub release. If it
 fails, start it again by hand with the same tag. Pre-releases such as `v1.2.3-rc.1`
 do not change `latest` or the other general image tags.
+
+**After the first release**, both packages are private, because GitHub creates them that
+way, and `docker run` and `helm install` from the README fail for everybody else. Open
+<https://github.com/orgs/PlatformNerds/packages>, and for `the-redirector` and
+`charts/the-redirector` choose *Package settings*, *Change visibility*, *Public*. The
+organization has to allow public packages. Then test without credentials:
+
+```bash
+export DOCKER_CONFIG="$(mktemp -d)" HELM_REGISTRY_CONFIG="$(mktemp)"
+docker pull ghcr.io/platformnerds/the-redirector:1.2.3
+helm show chart oci://ghcr.io/platformnerds/charts/the-redirector --version 1.2.3
+```
 
 ## Questions?
 

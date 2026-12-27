@@ -161,11 +161,7 @@ jobs:
           path: dist/
 
       - name: Take the release notes from the changelog
-        env:
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          awk -v heading="## [$VERSION]" 'index($0, "## [") == 1 { on = index($0, heading) == 1; next } on' CHANGELOG.md > notes.md
-          grep -q . notes.md
+        run: ./scripts/release-notes.sh "$TAG" > notes.md
 
       - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
