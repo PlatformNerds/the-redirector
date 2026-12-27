@@ -135,10 +135,6 @@ func serve(args []string) error {
 		return nil
 	}
 
-	info, err := os.Stat(*configPath)
-	if err != nil {
-		return err
-	}
 	cfg, err := config.LoadDirectory(*configPath)
 	if err != nil {
 		return err
@@ -179,8 +175,8 @@ func serve(args []string) error {
 	}()
 
 	if *watchConfig {
-		dirs := func() []string { return watcher.ConfigDirs(*configPath, info.IsDir(), srv.Config().RulesInclude) }
-		w, err := watcher.New(dirs, *watchDebounce, reload)
+		find := watcher.ConfigFiles(*configPath, func() []string { return srv.Config().RulesInclude })
+		w, err := watcher.New(find, *watchDebounce, reload)
 		if err != nil {
 			return fmt.Errorf("watching config (disable with -watch=false): %w", err)
 		}

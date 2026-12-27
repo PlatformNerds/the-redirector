@@ -3,13 +3,15 @@ package watcher
 
 import (
 	"context"
-	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/rs/zerolog/log"
+
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 // Watcher watches directories rather than files: editors, and Kubernetes when
@@ -17,15 +19,17 @@ import (
 // watch on the old file would never fire again.
 type Watcher struct {
 	fs       *fsnotify.Watcher
-	dirs     func() []string
+	find     func() (*config.Files, error)
+	dirs     map[string]bool // every relevant file in them counts
+	links    map[string]bool // only these in their directories count
 	debounce time.Duration
 	reload   func() error
 }
 
-// New creates a watcher. dirs lists the directories to watch and is asked
-// again after every reload. reload runs once no change was seen for the
+// New creates a watcher. find lists what to watch and is asked again after
+// every reload. reload runs once no change was seen for the
 // debounce period.
-func New(dirs func() []string, debounce time.Duration, reload func() error) (*Watcher, error) {
+func New(find func() (*config.Files, error), debounce time.Duration, reload func() error) (*Watcher, error) {
 	w, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
@@ -33,17 +37,30 @@ func New(dirs func() []string, debounce time.Duration, reload func() error) (*Wa
 	if debounce <= 0 {
 		debounce = 500 * time.Millisecond
 	}
-	watcher := &Watcher{fs: w, dirs: dirs, debounce: debounce, reload: reload}
+	watcher := &Watcher{fs: w, find: find, dirs: map[string]bool{}, links: map[string]bool{}, debounce: debounce, reload: reload}
 	watcher.addDirs()
 	return watcher, nil
 }
 
 // addDirs is safe to repeat; a directory is only watched once.
 func (w *Watcher) addDirs() {
-	for _, dir := range w.dirs() {
+	files, err := w.find()
+	if err != nil {
+		log.Warn().Err(err).Msg("Cannot find the config files to watch, keeping the known ones")
+		return
+	}
+	watch := func(dir string) {
 		if err := w.fs.Add(dir); err != nil {
 			log.Warn().Err(err).Str("path", dir).Msg("Cannot watch directory for config changes")
 		}
+	}
+	for _, dir := range files.Dirs {
+		w.dirs[dir] = true
+		watch(dir)
+	}
+	for _, link := range files.Links {
+		w.links[link] = true
+		watch(filepath.Dir(link))
 	}
 }
 
@@ -57,7 +74,7 @@ func (w *Watcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case event := <-w.fs.Events:
-			if relevant(event) {
+			if w.relevant(event) {
 				log.Debug().Str("path", event.Name).Stringer("op", event.Op).Msg("Config file changed")
 				timer.Reset(w.debounce)
 			}
@@ -74,8 +91,15 @@ func (w *Watcher) Run(ctx context.Context) {
 	}
 }
 
-func relevant(event fsnotify.Event) bool {
+func (w *Watcher) relevant(event fsnotify.Event) bool {
 	if event.Op == fsnotify.Chmod {
+		return false
+	}
+	event.Name = filepath.Clean(event.Name)
+	if w.links[event.Name] {
+		return true
+	}
+	if !w.dirs[filepath.Dir(event.Name)] {
 		return false
 	}
 	name := filepath.Base(event.Name)
@@ -89,31 +113,23 @@ func relevant(event fsnotify.Event) bool {
 	case ".yaml", ".yml", ".csv", "": // no extension: probably a directory
 		return true
 	}
-	return false
+	info, err := os.Stat(event.Name)
+	return err == nil && info.IsDir()
 }
 
-// ConfigDirs returns the directories that hold the config at path: its
-// visible subdirectories if it is a directory, otherwise the parent directory
-// and those of the given included files.
-func ConfigDirs(path string, isDir bool, includes []string) []string {
-	if !isDir {
-		base := filepath.Dir(path)
-		dirs := []string{base}
-		for _, include := range includes {
-			dirs = append(dirs, filepath.Dir(filepath.Join(base, include)))
+// ConfigFiles returns a function that finds what to watch for the config at
+// path. includes returns the rules_include entries of a single file.
+func ConfigFiles(path string, includes func() []string) func() (*config.Files, error) {
+	return func() (*config.Files, error) {
+		files, err := config.FindFiles(path)
+		if err != nil {
+			return nil, err
 		}
-		return dirs
+		if len(files.YAML) == 1 {
+			for _, include := range includes() {
+				files.Dirs = append(files.Dirs, filepath.Dir(filepath.Join(filepath.Dir(files.YAML[0]), include)))
+			}
+		}
+		return files, nil
 	}
-	var dirs []string
-	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
-			return nil
-		}
-		if p != path && strings.HasPrefix(d.Name(), ".") {
-			return filepath.SkipDir
-		}
-		dirs = append(dirs, p)
-		return nil
-	})
-	return dirs
 }

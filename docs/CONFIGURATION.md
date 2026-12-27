@@ -31,7 +31,8 @@ a file switches expansion off for it.
 | ExpandEnv | bool | `expand_env` | `true` | Expand `${VAR}` in this file |
 
 If `-config` names a directory, all YAML files in it and its subdirectories are
-merged in alphabetical order, except hidden ones. Rules are combined. Any other
+merged in alphabetical order, except hidden ones. Links are followed, also to
+directories, and a file that can be reached in two ways counts once. Rules are combined. Any other
 section may only be in one file, unless the values are the same.
 
 ---

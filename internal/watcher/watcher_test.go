@@ -19,10 +19,10 @@ func write(t *testing.T, path string) {
 	}
 }
 
-func start(t *testing.T, path string, isDir bool, includes ...string) <-chan struct{} {
+func start(t *testing.T, path string, includes ...string) <-chan struct{} {
 	t.Helper()
 	reloads := make(chan struct{}, 10)
-	w, err := New(func() []string { return ConfigDirs(path, isDir, includes) }, 50*time.Millisecond,
+	w, err := New(ConfigFiles(path, func() []string { return includes }), 50*time.Millisecond,
 		func() error { reloads <- struct{}{}; return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestFile(t *testing.T) {
 	include := filepath.Join(dir, "rules", "a.csv")
 	write(t, path)
 	write(t, include)
-	reloads := start(t, path, false, "rules/a.csv")
+	reloads := start(t, path, "rules/a.csv")
 
 	for range 5 {
 		write(t, path)
@@ -109,7 +109,7 @@ func TestKubernetesConfigMap(t *testing.T) {
 		if isDir {
 			path = dir
 		}
-		reloads := start(t, path, isDir)
+		reloads := start(t, path)
 		for _, v := range []string{"..v2", "..v3"} {
 			write(t, filepath.Join(dir, v, "config.yaml"))
 			link(v, "..data")
@@ -121,7 +121,7 @@ func TestKubernetesConfigMap(t *testing.T) {
 func TestDirectory_NewSubdirectory(t *testing.T) {
 	dir := t.TempDir()
 	write(t, filepath.Join(dir, "a.yaml"))
-	reloads := start(t, dir, true)
+	reloads := start(t, dir)
 
 	sub := filepath.Join(dir, "team", "b.yaml")
 	write(t, sub)
@@ -132,4 +132,35 @@ func TestDirectory_NewSubdirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, "removed file", reloads, 1)
+}
+
+// The directory of the config can be a link that a deployment moves to the
+// next release.
+func TestDirectory_IsLink(t *testing.T) {
+	tmp := t.TempDir()
+	write(t, filepath.Join(tmp, "v1.0", "team", "a.yaml"))
+	write(t, filepath.Join(tmp, "v2.0", "team", "a.yaml"))
+	point := func(target string) {
+		next := filepath.Join(tmp, "next")
+		if err := os.Symlink(target, next); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(next, filepath.Join(tmp, "live.d")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point("v1.0")
+	reloads := start(t, filepath.Join(tmp, "live.d"))
+	write(t, filepath.Join(tmp, "v1.0", "team", "a.yaml"))
+	expect(t, "file below the link", reloads, 1)
+
+	point("v2.0")
+	if runtime.GOOS == "linux" { // other systems do not report a replaced link
+		expect(t, "moved link", reloads, 1)
+		write(t, filepath.Join(tmp, "v2.0", "team", "a.yaml"))
+		expect(t, "file below the new target", reloads, 1)
+	}
+
+	write(t, filepath.Join(tmp, "other.yaml"))
+	expect(t, "unrelated file next to the link", reloads, 0)
 }

@@ -316,3 +316,50 @@ func TestRulesInclude(t *testing.T) {
 		t.Error("an include must not be able to set auth")
 	}
 }
+
+func symlink(t *testing.T, target string, name ...string) {
+	t.Helper()
+	path := filepath.Join(name...)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadDirectory_FollowsLinks(t *testing.T) {
+	const rule = "rules: [{id: %s, match: {path: /%[1]s}, redirect: {to: https://example.com/}}]"
+	tmp := t.TempDir()
+	d := filepath.Join(tmp, "releases", "1")
+	write(t, d, "a.yaml", fmt.Sprintf(rule, "a"))
+	// A projected Kubernetes volume with subdirectories
+	write(t, d, "..v1/team/b.yaml", fmt.Sprintf(rule, "b"))
+	symlink(t, "..v1", d, "..data")
+	symlink(t, "..data/team", d, "team")
+	// The same files again, and a cycle
+	symlink(t, "team", d, "zz-again")
+	symlink(t, "../a.yaml", d, "sub", "copy.yaml")
+	symlink(t, "..", d, "sub", "up")
+	symlink(t, "nowhere", d, "dangling")
+	symlink(t, "releases/1", tmp, "current") // the path itself is a link
+
+	for _, path := range []string{d, filepath.Join(tmp, "current")} {
+		cfg, err := LoadDirectory(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range cfg.Rules {
+			got = append(got, r.ID)
+		}
+		if strings.Join(got, " ") != "a b" {
+			t.Errorf("%s: rules %v", path, got)
+		}
+	}
+
+	symlink(t, "nowhere", d, "dangling.yaml")
+	if _, err := LoadDirectory(d); err == nil {
+		t.Error("a missing file was ignored")
+	}
+}

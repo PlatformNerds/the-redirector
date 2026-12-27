@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
-	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -58,8 +57,8 @@ func ParseRules(data []byte) (*Config, error) {
 	return ParseBytes(data)
 }
 
-// LoadDirectory loads path. A directory is walked recursively (hidden files
-// and directories are skipped) and its YAML files are merged in alphabetical
+// LoadDirectory loads path. The files of a directory are found by FindFiles and
+// its YAML files are merged in alphabetical
 // order: rules are concatenated, and every other section may be defined once.
 func LoadDirectory(path string) (*Config, error) {
 	info, err := os.Stat(path)
@@ -70,28 +69,11 @@ func LoadDirectory(path string) (*Config, error) {
 		return Load(path)
 	}
 
-	var files []string
-	err = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		// Kubernetes mounts a ConfigMap as symlinks into a hidden ..data
-		// directory; walking that too would load every file twice.
-		if p != path && strings.HasPrefix(d.Name(), ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if ext := filepath.Ext(p); !d.IsDir() && (ext == ".yaml" || ext == ".yml") {
-			files = append(files, p)
-		}
-		return nil
-	})
+	found, err := FindFiles(path)
 	if err != nil {
 		return nil, fmt.Errorf("walking directory: %w", err)
 	}
-	sort.Strings(files)
+	files := found.YAML
 
 	parsed := make([]*Config, len(files))
 	included := make(map[string]bool)
@@ -102,14 +84,14 @@ func LoadDirectory(path string) (*Config, error) {
 		}
 		parsed[i] = cfg
 		for _, inc := range includes {
-			included[inc] = true
+			included[realPath(inc)] = true
 		}
 	}
 
 	var merged Config
 	definedIn := make(map[string]string)
 	for i, file := range files {
-		if included[filepath.Clean(file)] {
+		if included[realPath(file)] {
 			continue // already loaded through rules_include
 		}
 		if err := mergeInto(&merged, parsed[i], definedIn, file); err != nil {
@@ -117,6 +99,13 @@ func LoadDirectory(path string) (*Config, error) {
 		}
 	}
 	return finish(&merged)
+}
+
+func realPath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	return filepath.Clean(path)
 }
 
 // MarshalRules renders the rules of cfg for delivery to a redirector. Other
