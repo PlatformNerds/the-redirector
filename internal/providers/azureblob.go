@@ -13,7 +13,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/rs/zerolog/log"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func init() {

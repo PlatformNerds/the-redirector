@@ -14,9 +14,9 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/server"
-	"github.com/jamengual/the-redirector/internal/watcher"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/server"
+	"github.com/PlatformNerds/the-redirector/internal/watcher"
 )
 
 var (

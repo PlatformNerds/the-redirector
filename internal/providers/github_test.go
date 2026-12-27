@@ -16,7 +16,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 // validTestConfig is a minimal valid YAML config for testing Fetch methods.

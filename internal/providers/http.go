@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func init() {

@@ -10,8 +10,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/providers"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/providers"
 )
 
 // mockSource is a test source that returns a fixed config.

@@ -54,4 +54,4 @@ Your release is named {{ .Release.Name }}.
    Management API endpoints require authentication.
 {{- end }}
 
-For more information, visit: https://github.com/jamengual/the-redirector
+For more information, visit: https://github.com/PlatformNerds/the-redirector

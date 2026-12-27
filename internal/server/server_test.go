@@ -6,10 +6,10 @@ import (
 
 	"github.com/valyala/fasthttp"
 
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/router"
-	"github.com/jamengual/the-redirector/internal/stats"
-	"github.com/jamengual/the-redirector/internal/versioning"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/router"
+	"github.com/PlatformNerds/the-redirector/internal/stats"
+	"github.com/PlatformNerds/the-redirector/internal/versioning"
 )
 
 // newTestServer creates a minimal server suitable for handler-level tests.

@@ -13,6 +13,6 @@ keywords:
 maintainers:
   - name: The Redirector Team
 sources:
-  - https://github.com/jamengual/the-redirector
-home: https://github.com/jamengual/the-redirector
-icon: https://raw.githubusercontent.com/jamengual/the-redirector/main/docs/logo.png
+  - https://github.com/PlatformNerds/the-redirector
+home: https://github.com/PlatformNerds/the-redirector
+icon: https://raw.githubusercontent.com/PlatformNerds/the-redirector/main/docs/logo.png

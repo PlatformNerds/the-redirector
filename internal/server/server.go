@@ -20,14 +20,14 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/jamengual/the-redirector/internal/auth"
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/metrics"
-	"github.com/jamengual/the-redirector/internal/ratelimit"
-	"github.com/jamengual/the-redirector/internal/router"
-	"github.com/jamengual/the-redirector/internal/stats"
-	"github.com/jamengual/the-redirector/internal/tracing"
-	"github.com/jamengual/the-redirector/internal/versioning"
+	"github.com/PlatformNerds/the-redirector/internal/auth"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/metrics"
+	"github.com/PlatformNerds/the-redirector/internal/ratelimit"
+	"github.com/PlatformNerds/the-redirector/internal/router"
+	"github.com/PlatformNerds/the-redirector/internal/stats"
+	"github.com/PlatformNerds/the-redirector/internal/tracing"
+	"github.com/PlatformNerds/the-redirector/internal/versioning"
 )
 
 // Header and content-type constants used throughout the server.

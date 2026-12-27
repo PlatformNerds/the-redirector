@@ -20,7 +20,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/rs/zerolog/log"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func init() {

@@ -19,8 +19,8 @@ import (
 
 	"github.com/rs/zerolog/log"
 
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/providers"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/providers"
 )
 
 // TargetConfig configures a redirector target.

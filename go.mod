@@ -1,4 +1,4 @@
-module github.com/jamengual/the-redirector
+module github.com/PlatformNerds/the-redirector
 
 go 1.25.5
 

@@ -22,7 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/jamengual/the-redirector/internal/providers"
+	"github.com/PlatformNerds/the-redirector/internal/providers"
 )
 
 // Test configuration used across all providers

@@ -4,7 +4,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func TestRouter_ExactMatch(t *testing.T) {

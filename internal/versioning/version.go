@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 // ConfigVersion represents a specific version of the configuration.

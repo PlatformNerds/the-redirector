@@ -17,7 +17,7 @@ import (
 
 const (
 	// TracerName is the instrumentation name for the tracer.
-	TracerName = "github.com/jamengual/the-redirector"
+	TracerName = "github.com/PlatformNerds/the-redirector"
 )
 
 // Config holds tracing configuration.

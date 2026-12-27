@@ -3,7 +3,7 @@ package versioning
 import (
 	"testing"
 
-	"github.com/jamengual/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func TestStore(t *testing.T) {

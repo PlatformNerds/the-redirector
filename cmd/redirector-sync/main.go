@@ -22,10 +22,10 @@ import (
 	"github.com/rs/zerolog/log"
 	"gopkg.in/yaml.v3"
 
-	"github.com/jamengual/the-redirector/internal/config"
-	"github.com/jamengual/the-redirector/internal/lint"
-	"github.com/jamengual/the-redirector/internal/metrics"
-	"github.com/jamengual/the-redirector/internal/providers"
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/PlatformNerds/the-redirector/internal/lint"
+	"github.com/PlatformNerds/the-redirector/internal/metrics"
+	"github.com/PlatformNerds/the-redirector/internal/providers"
 )
 
 // SyncerConfig configures the config syncer service.
