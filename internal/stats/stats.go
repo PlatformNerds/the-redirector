@@ -2,6 +2,8 @@
 package stats
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -265,14 +267,9 @@ func (c *Collector) GetSummary() Summary {
 		return true
 	})
 
-	// Sort by hits (simple bubble sort for small lists)
-	for i := 0; i < len(topRules); i++ {
-		for j := i + 1; j < len(topRules); j++ {
-			if topRules[j].Hits > topRules[i].Hits {
-				topRules[i], topRules[j] = topRules[j], topRules[i]
-			}
-		}
-	}
+	slices.SortFunc(topRules, func(a, b RuleStats) int {
+		return cmp.Or(cmp.Compare(b.Hits, a.Hits), cmp.Compare(a.ID, b.ID))
+	})
 
 	// Limit to top 10
 	if len(topRules) > 10 {
@@ -382,3 +379,6 @@ func (c *Collector) Reset() {
 	c.ringHead = 0
 	c.ringMu.Unlock()
 }
+
+// Forget drops the statistics of a rule that no longer exists.
+func (c *Collector) Forget(ruleID string) { c.ruleStats.Delete(ruleID) }

@@ -133,6 +133,10 @@ func (s *Server) apply(cfg *config.Config, c change) (*versioning.ConfigVersion,
 		prev.limiter.Close()
 	}
 
+	if prev != nil {
+		s.forgetRemoved(prev.cfg.Rules, cfg.Rules)
+	}
+
 	version := s.versionStore.Current()
 	if prev == nil || version == nil || version.Hash != versioning.Hash(cfg) || !reflect.DeepEqual(prev.cfg.Auth, cfg.Auth) {
 		version = s.versionStore.Add(cfg, c.configSource)
@@ -150,6 +154,30 @@ func (s *Server) apply(cfg *config.Config, c change) (*versioning.ConfigVersion,
 		Str("hash", version.Hash).
 		Msg("Configuration applied")
 	return version, nil
+}
+
+// forgetRemoved drops metrics and statistics of rules that are gone. A request
+// that is in progress can bring one back, which is harmless.
+func (s *Server) forgetRemoved(old, current []config.Rule) {
+	type key struct {
+		id        string
+		matchType config.MatchType
+	}
+	types := make(map[key]bool, len(current))
+	ids := make(map[string]bool, len(current))
+	for i := range current {
+		types[key{current[i].ID, current[i].Match.Type}] = true
+		ids[current[i].ID] = true
+	}
+	for i := range old {
+		rule := &old[i]
+		if !types[key{rule.ID, rule.Match.Type}] {
+			s.metrics.ForgetRule(rule.ID, string(rule.Match.Type))
+		}
+		if !ids[rule.ID] {
+			s.stats.Forget(rule.ID)
+		}
+	}
 }
 
 func (s *Server) buildState(cfg *config.Config, prev *state) (*state, error) {

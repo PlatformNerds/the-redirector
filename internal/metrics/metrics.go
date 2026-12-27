@@ -3,6 +3,7 @@ package metrics
 
 import (
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -22,6 +23,7 @@ type BuildInfo struct {
 type Metrics struct {
 	// Request metrics
 	RequestsTotal    *prometheus.CounterVec
+	requestLabels    sync.Map // [2]string{method, status} seen in RequestsTotal
 	RequestDuration  *prometheus.HistogramVec
 	RequestsInFlight prometheus.Gauge
 
@@ -286,6 +288,11 @@ func (m *Metrics) RecordRequest(method string, status int, ruleID string, durati
 
 	method = methodLabel(method)
 	m.RequestsTotal.WithLabelValues(method, statusStr, ruleID).Inc()
+	if labels := [2]string{method, statusStr}; ruleID != "none" {
+		if _, ok := m.requestLabels.Load(labels); !ok {
+			m.requestLabels.Store(labels, true)
+		}
+	}
 	m.RequestDuration.WithLabelValues(method, statusStr).Observe(durationSeconds)
 	m.ResponseSize.WithLabelValues(statusStr).Observe(float64(responseBytes))
 }
@@ -298,6 +305,17 @@ func (m *Metrics) RecordHostRejected() {
 // RecordRuleMatch records a rule match.
 func (m *Metrics) RecordRuleMatch(ruleID, matchType string) {
 	m.RuleMatchesTotal.WithLabelValues(ruleID, matchType).Inc()
+}
+
+// ForgetRule deletes the series of a rule that no longer exists. Rules with
+// generated IDs would otherwise add series for as long as the process runs.
+func (m *Metrics) ForgetRule(ruleID, matchType string) {
+	m.RuleMatchesTotal.DeleteLabelValues(ruleID, matchType)
+	m.requestLabels.Range(func(key, _ any) bool {
+		labels := key.([2]string)
+		m.RequestsTotal.DeleteLabelValues(labels[0], labels[1], ruleID)
+		return true
+	})
 }
 
 // RecordConfigReload records a config reload attempt.

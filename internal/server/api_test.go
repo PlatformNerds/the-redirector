@@ -485,3 +485,38 @@ func TestManagement_WithoutAuthNeedsLocalHost(t *testing.T) {
 		}
 	}
 }
+
+// Rules that come and go must not leave time series and statistics behind.
+func TestApply_ForgetsRemovedRules(t *testing.T) {
+	s, _ := load(t, authYAML+"stats: {enabled: true}\n"+rules)
+	push := func(id string) {
+		t.Helper()
+		body := "rules: [{id: " + id + ", match: {path: /x}, redirect: {to: https://example.com/}}, {id: kept, match: {path: /k}, redirect: {status: 200, body: ok}}]"
+		if got, resp := api(t, s, "POST", "/api/v1/config", "k-write", body); got != 200 {
+			t.Fatalf("push: %d %s", got, resp)
+		}
+		location(t, s, "/x")
+		location(t, s, "/k")
+	}
+	for i := range 20 {
+		push(fmt.Sprintf("gone-%d", i))
+	}
+	push("last")
+
+	_, text := api(t, s, "GET", "/metrics", "k-admin", "")
+	if strings.Contains(text, "gone-") {
+		t.Error("series of removed rules are left")
+	}
+	for _, want := range []string{
+		`redirector_rule_matches_total{match_type="exact",rule_id="kept"} 21`,
+		`redirector_requests_total{method="GET",rule_id="kept",status="2xx"} 21`,
+		`redirector_requests_total{method="GET",rule_id="last",status="3xx"} 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no %s", want)
+		}
+	}
+	if _, body := api(t, s, "GET", "/stats", "k-admin", ""); strings.Contains(body, "gone-") || !strings.Contains(body, "kept") {
+		t.Errorf("stats: %s", body)
+	}
+}

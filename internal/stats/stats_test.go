@@ -2,6 +2,7 @@ package stats
 
 import (
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -398,4 +399,23 @@ func TestCollector_ResetWhileRecording(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// /stats is polled by the TUI, so it has to be quick with many rules.
+func TestGetSummary_ManyRules(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BufferSize: 1})
+	for i := range 100000 {
+		c.updateRuleStats(strconv.Itoa(i), 1)
+	}
+	for range 3 {
+		c.updateRuleStats("777", 1)
+	}
+	start := time.Now()
+	top := c.GetSummary().TopRules
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v", took)
+	}
+	if len(top) != 10 || top[0].ID != "777" || top[0].Hits != 4 {
+		t.Errorf("top rules %+v", top)
+	}
 }
