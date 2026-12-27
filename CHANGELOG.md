@@ -2,7 +2,7 @@
 
 Versions follow [semantic versioning](https://semver.org/).
 
-## [1.0.0] - YYYY-MM-DD (placeholder: the owner sets the release date)
+## [1.0.0] - 2026-12-27
 
 This release fixes security problems in every 0.x version. Upgrade as soon as you
 can, and read [Migrating from 0.x](#migrating-from-0x) first: several defaults and
