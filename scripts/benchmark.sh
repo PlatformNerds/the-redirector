@@ -31,7 +31,6 @@ REDIRECTOR_BIN="${PROJECT_ROOT}/bin/redirector"
 USE_DOCKER=false
 SCENARIOS=("smoke" "load" "stress")
 BASE_URL="http://localhost:8080"
-MANAGEMENT_URL="http://localhost:8081"
 
 # Resource profiles for Docker testing
 declare -A CPU_LIMITS=(
@@ -91,7 +90,9 @@ build_redirector() {
     mkdir -p bin
 
     # Build with optimizations
-    CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/redirector ./cmd/redirector
+    local goos=""
+    if [ "$USE_DOCKER" = true ]; then goos=linux; fi
+    CGO_ENABLED=0 GOOS="$goos" go build -ldflags="-s -w" -o bin/redirector ./cmd/redirector
 
     if [ ! -f "$REDIRECTOR_BIN" ]; then
         log_error "Failed to build redirector"
@@ -115,7 +116,8 @@ start_redirector() {
     # Wait for server to be ready
     local retries=30
     while [ $retries -gt 0 ]; do
-        if curl -s "${MANAGEMENT_URL}/health" > /dev/null 2>&1; then
+        # Any response will do: the management API is not reachable in a container.
+        if curl -s "${BASE_URL}/" > /dev/null 2>&1; then
             log_info "Redirector is ready"
             return 0
         fi
@@ -154,11 +156,10 @@ start_redirector_docker() {
         --cpus="$cpu_limit" \
         --memory="$mem_limit" \
         -p 8080:8080 \
-        -p 8081:8081 \
         -v "${CONFIG_FILE}:/etc/redirector/config.yaml:ro" \
         -v "${REDIRECTOR_BIN}:/usr/local/bin/redirector:ro" \
         --entrypoint /usr/local/bin/redirector \
-        alpine:latest \
+        alpine:3.25.1 \
         -config /etc/redirector/config.yaml -log-level warn
 }
 

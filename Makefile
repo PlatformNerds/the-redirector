@@ -1,9 +1,12 @@
-.PHONY: all build build-all test bench lint clean docker run help integration-test integration-up integration-down
+.PHONY: all build build-all build-linux dist test test-short test-coverage \
+	integration-up integration-down integration-test bench bench-router \
+	load-test-quick load-test-full load-test-wrk lint fmt vet deps tidy \
+	docker-build docker-run run run-dev clean help
 
 # Variables
 BINARY_NAME=redirector
 VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-BUILD_TIME=$(shell date -u '+%Y-%m-%d_%H:%M:%S')
+BUILD_TIME=$(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
 LDFLAGS=-ldflags "-X main.version=$(VERSION) -X main.buildTime=$(BUILD_TIME)"
 
 # Go parameters
@@ -25,9 +28,13 @@ build-all: ## Build all binaries (redirector, redirector-sync, redirector-tui)
 	$(GOBUILD) $(LDFLAGS) -o bin/redirector-sync ./cmd/redirector-sync
 	$(GOBUILD) $(LDFLAGS) -o bin/redirector-tui ./cmd/redirector-tui
 
-build-linux: ## Build all binaries for Linux
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS) -o bin/redirector-linux-amd64 ./cmd/redirector
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GOBUILD) $(LDFLAGS) -o bin/redirector-sync-linux-amd64 ./cmd/redirector-sync
+build-linux: ## Build all binaries for Linux (amd64 and arm64)
+	for arch in amd64 arm64; do for cmd in redirector redirector-sync redirector-tui; do \
+		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch $(GOBUILD) $(LDFLAGS) -o bin/$$cmd-linux-$$arch ./cmd/$$cmd || exit 1; \
+	done; done
+
+dist: ## Build the release archives and their checksums in dist/
+	./scripts/build-dist.sh $(VERSION)
 
 ## Testing
 
@@ -44,24 +51,18 @@ test-coverage: ## Run tests with coverage report
 
 ## Integration Testing
 
-integration-up: ## Start integration test infrastructure
-	docker compose -f test/integration/docker compose.yml up -d
-	@echo "Waiting for services to be ready..."
-	@sleep 15
-	@chmod +x test/integration/setup.sh
-	./test/integration/setup.sh
+# The ports can be changed, see test/integration/docker-compose.yml
+COMPOSE=docker compose -f test/integration/docker-compose.yml
 
-integration-down: ## Stop integration test infrastructure
-	docker compose -f test/integration/docker compose.yml down -v
+integration-up: ## Start the emulators for the integration tests
+	$(COMPOSE) up -d --wait
 
-integration-test: integration-up ## Run integration tests (starts infrastructure if needed)
-	AWS_ACCESS_KEY_ID=test \
-	AWS_SECRET_ACCESS_KEY=test \
-	AWS_DEFAULT_REGION=us-east-1 \
-	AWS_ENDPOINT_URL=http://localhost:4566 \
-	STORAGE_EMULATOR_HOST=http://localhost:4443 \
-	$(GOTEST) -tags=integration -v ./test/integration/...
-	@$(MAKE) integration-down
+integration-down: ## Stop the emulators
+	$(COMPOSE) down -v
+
+integration-test: integration-up ## Run the integration tests against emulators
+	$(GOTEST) -tags=integration -count=1 -v ./test/integration/...; \
+		status=$$?; $(MAKE) integration-down; exit $$status
 
 ## Benchmarking
 
@@ -120,10 +121,10 @@ tidy: ## Tidy dependencies
 ## Docker
 
 docker-build: ## Build Docker image
-	docker build -t the-redirector:$(VERSION) .
+	docker build --build-arg VERSION=$(VERSION) -t the-redirector:$(VERSION) .
 
-docker-run: ## Run Docker container
-	docker run -p 8080:8080 -p 8081:8081 -v $(PWD)/config.yaml:/config.yaml the-redirector:$(VERSION)
+docker-run: ## Run Docker container (the management API is not published)
+	docker run -p 8080:8080 -v "$(CURDIR)/config.yaml:/etc/redirector/config.yaml:ro" the-redirector:$(VERSION)
 
 ## Development
 
@@ -136,7 +137,7 @@ run-dev: ## Run with go run (faster iteration)
 ## Cleanup
 
 clean: ## Clean build artifacts
-	rm -rf bin/
+	rm -rf bin/ dist/
 	rm -f coverage.out coverage.html
 
 ## Help
