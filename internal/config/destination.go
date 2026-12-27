@@ -219,7 +219,7 @@ func (r *Rule) Location(path string, captures []string, query string) (string, e
 		if sep != 0 {
 			b.WriteByte(sep)
 		}
-		b.WriteString(query)
+		b.WriteString(escapeLiteral(query))
 	}
 	if d.hasFrag {
 		b.WriteByte('#')

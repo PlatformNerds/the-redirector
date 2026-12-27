@@ -15,13 +15,13 @@ import (
 
 // ConfigVersion represents a specific version of the configuration.
 type ConfigVersion struct {
-	Version    int            `json:"version"`     // Monotonically increasing version number
-	Hash       string         `json:"hash"`        // SHA256 hash of config content
-	LoadedAt   time.Time      `json:"loaded_at"`   // When this version was loaded
-	Source     string         `json:"source"`      // Source of config (file path, s3, github)
-	RulesCount int            `json:"rules_count"` // Number of rules in this version
-	Changes    *ConfigChanges `json:"changes"`     // Changes from previous version
-	Config     *config.Config `json:"-"`           // The actual config (not serialized)
+	Version    int            `json:"version"`           // Monotonically increasing version number
+	Hash       string         `json:"hash"`              // SHA256 hash of config content
+	LoadedAt   time.Time      `json:"loaded_at"`         // When this version was loaded
+	Source     string         `json:"source"`            // Source of config (file path, s3, github)
+	RulesCount int            `json:"rules_count"`       // Number of rules in this version
+	Changes    *ConfigChanges `json:"changes,omitempty"` // Changes from previous version
+	Config     *config.Config `json:"-"`                 // The actual config (not serialized)
 }
 
 // ConfigChanges describes what changed between versions.
@@ -147,43 +147,6 @@ func (s *Store) Previous() *ConfigVersion {
 
 	prevIdx := (s.current - 1 + s.maxVersions) % s.maxVersions
 	return s.versions[prevIdx]
-}
-
-// Rollback sets a previous version as current without changing it.
-// Returns the version rolled back to, or nil if version not found.
-func (s *Store) Rollback(version int) *ConfigVersion {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Find the version
-	for i := 0; i < s.count; i++ {
-		idx := (s.current - i + s.maxVersions) % s.maxVersions
-		if s.versions[idx] != nil && s.versions[idx].Version == version {
-			// Create a new version entry for the rollback
-			rolledBack := &ConfigVersion{
-				Version:    s.nextVersion,
-				Hash:       s.versions[idx].Hash,
-				LoadedAt:   time.Now(),
-				Source:     "rollback:" + s.versions[idx].Source,
-				RulesCount: s.versions[idx].RulesCount,
-				Changes:    s.calculateChanges(s.versions[s.current].Config, s.versions[idx].Config),
-				Config:     s.versions[idx].Config,
-			}
-
-			// Store as new current
-			s.current = (s.current + 1) % s.maxVersions
-			s.versions[s.current] = rolledBack
-
-			if s.count < s.maxVersions {
-				s.count++
-			}
-			s.nextVersion++
-
-			return rolledBack
-		}
-	}
-
-	return nil
 }
 
 // Hash identifies the content of a config. The auth section is left out

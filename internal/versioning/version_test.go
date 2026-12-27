@@ -78,44 +78,6 @@ func TestStore(t *testing.T) {
 	}
 }
 
-func TestStoreRollback(t *testing.T) {
-	store := NewStore(5)
-
-	// Add configs
-	cfg1 := &config.Config{
-		Version: "1.0",
-		Rules:   []config.Rule{{ID: "rule-1"}},
-	}
-	store.Add(cfg1, "file:config.yaml")
-
-	cfg2 := &config.Config{
-		Version: "1.0",
-		Rules:   []config.Rule{{ID: "rule-1"}, {ID: "rule-2"}},
-	}
-	store.Add(cfg2, "file:config.yaml")
-
-	cfg3 := &config.Config{
-		Version: "1.0",
-		Rules:   []config.Rule{{ID: "rule-3"}},
-	}
-	store.Add(cfg3, "file:config.yaml")
-
-	// Rollback to version 1
-	rolled := store.Rollback(1)
-	if rolled == nil {
-		t.Fatal("Rollback should succeed")
-	}
-	if rolled.Version != 4 { // New version number
-		t.Errorf("Rolled back version should be 4, got %d", rolled.Version)
-	}
-	if rolled.RulesCount != 1 {
-		t.Errorf("Rolled back should have 1 rule, got %d", rolled.RulesCount)
-	}
-	if rolled.Source != "rollback:file:config.yaml" {
-		t.Errorf("Source should indicate rollback, got %s", rolled.Source)
-	}
-}
-
 func TestStoreRingBuffer(t *testing.T) {
 	store := NewStore(3)
 

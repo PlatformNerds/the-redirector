@@ -83,7 +83,7 @@ func (s *ShortFormRule) applyOptions(options []string) error {
 			s.PreserveQuery = true
 		default:
 			status, err := strconv.Atoi(opt)
-			if err != nil || status < 100 || status >= 600 {
+			if err != nil || status < 200 || status >= 600 {
 				return fmt.Errorf("unknown option %q in rule for %s", opt, s.Source)
 			}
 			s.Status = status

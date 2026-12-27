@@ -79,7 +79,7 @@ func New(registry prometheus.Registerer) *Metrics {
 				Help:      "HTTP request duration in seconds",
 				Buckets:   []float64{.00005, .0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1},
 			},
-			[]string{"method", "status", "rule_id"},
+			[]string{"method", "status"},
 		),
 
 		RequestsInFlight: promauto.With(registry).NewGauge(
@@ -284,8 +284,9 @@ func (m *Metrics) RecordRequest(method string, status int, ruleID string, durati
 		ruleID = "none"
 	}
 
+	method = methodLabel(method)
 	m.RequestsTotal.WithLabelValues(method, statusStr, ruleID).Inc()
-	m.RequestDuration.WithLabelValues(method, statusStr, ruleID).Observe(durationSeconds)
+	m.RequestDuration.WithLabelValues(method, statusStr).Observe(durationSeconds)
 	m.ResponseSize.WithLabelValues(statusStr).Observe(float64(responseBytes))
 }
 
@@ -322,6 +323,15 @@ func (m *Metrics) IncrementInFlight() {
 // DecrementInFlight decrements the in-flight request counter.
 func (m *Metrics) DecrementInFlight() {
 	m.RequestsInFlight.Dec()
+}
+
+// methodLabel keeps the method label bounded, because clients choose the method.
+func methodLabel(method string) string {
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE":
+		return method
+	}
+	return "other"
 }
 
 func statusToString(status int) string {

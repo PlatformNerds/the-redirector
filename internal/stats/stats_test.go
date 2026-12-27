@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -369,4 +370,32 @@ func TestCollector_LatencyBuckets(t *testing.T) {
 	if summary.LatencyBuckets[">=10ms"] != 1 {
 		t.Errorf("Expected 1 in >=10ms bucket, got %d", summary.LatencyBuckets[">=10ms"])
 	}
+}
+
+// Resetting under traffic used to crash the process with "sync: unlock of
+// unlocked mutex", which cannot be recovered.
+func TestCollector_ResetWhileRecording(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BufferSize: 10, SamplingRate: 1})
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+					c.Record(RequestRecord{Timestamp: time.Now(), Status: 200 + i%300, RuleID: fmt.Sprint(i % 50)})
+				}
+			}
+		}()
+	}
+	for i := 0; i < 2000; i++ {
+		c.Reset()
+		c.GetSummary()
+	}
+	close(done)
+	wg.Wait()
 }

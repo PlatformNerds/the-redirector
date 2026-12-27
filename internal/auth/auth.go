@@ -3,6 +3,7 @@ package auth
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 
 	"github.com/valyala/fasthttp"
@@ -33,7 +34,7 @@ const (
 // Principal represents an authenticated entity.
 type Principal struct {
 	ID          string       // Unique identifier (API key name or JWT subject)
-	Type        string       // "apikey" or "jwt"
+	Type        string       // "apikey", "jwt" or "ip"
 	Permissions []Permission // Granted permissions
 }
 
@@ -66,10 +67,10 @@ type Authenticator interface {
 
 // Config holds authentication configuration.
 type Config struct {
-	Enabled  bool          `yaml:"enabled"`
-	APIKeys  []APIKeyEntry `yaml:"api_keys"`
-	JWT      *JWTConfig    `yaml:"jwt"`
-	AllowIPs []string      `yaml:"allow_ips"` // IP allowlist (bypass auth)
+	Enabled  bool
+	APIKeys  []APIKeyEntry
+	JWT      *JWTConfig
+	AllowIPs []netip.Prefix // full access without credentials
 }
 
 // APIKeyEntry represents a single API key configuration.
@@ -103,27 +104,16 @@ func ExtractBearerToken(ctx *fasthttp.RequestCtx) string {
 	return strings.TrimSpace(parts[1])
 }
 
-// ExtractAPIKey extracts the API key from various sources.
-// Checks: X-API-Key header, Authorization header (ApiKey scheme), query param.
+// ExtractAPIKey extracts the API key from the X-API-Key header or the
+// Authorization header (ApiKey scheme). Keys in the query string are not
+// accepted, because URLs end up in logs.
 func ExtractAPIKey(ctx *fasthttp.RequestCtx) string {
-	// Check X-API-Key header first
 	if key := string(ctx.Request.Header.Peek("X-API-Key")); key != "" {
 		return key
 	}
-
-	// Check Authorization header with "ApiKey" scheme
-	auth := string(ctx.Request.Header.Peek("Authorization"))
-	if auth != "" {
-		parts := strings.SplitN(auth, " ", 2)
-		if len(parts) == 2 && strings.EqualFold(parts[0], "ApiKey") {
-			return strings.TrimSpace(parts[1])
-		}
+	scheme, key, _ := strings.Cut(string(ctx.Request.Header.Peek("Authorization")), " ")
+	if strings.EqualFold(scheme, "ApiKey") {
+		return strings.TrimSpace(key)
 	}
-
-	// Check query parameter (least preferred, not recommended)
-	if key := string(ctx.QueryArgs().Peek("api_key")); key != "" {
-		return key
-	}
-
 	return ""
 }

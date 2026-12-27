@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -66,7 +67,7 @@ func (a *JWTAuthenticator) Authenticate(ctx *fasthttp.RequestCtx) (*Principal, e
 	// Parse and validate token
 	token, err := jwt.ParseWithClaims(tokenString, &JWTClaims{}, func(token *jwt.Token) (any, error) {
 		return a.getSigningKey(token)
-	})
+	}, jwt.WithExpirationRequired())
 
 	if err != nil {
 		if errors.Is(err, jwt.ErrTokenExpired) {
@@ -168,7 +169,7 @@ func (a *JWTAuthenticator) extractPermissions(claims *JWTClaims) []Permission {
 
 	// Check "scope" claim (space-separated string, OAuth2 style)
 	if claims.Scope != "" {
-		for _, s := range splitScope(claims.Scope) {
+		for _, s := range strings.Fields(claims.Scope) {
 			permissions = append(permissions, Permission(s))
 		}
 	}
@@ -179,26 +180,6 @@ func (a *JWTAuthenticator) extractPermissions(claims *JWTClaims) []Permission {
 	}
 
 	return permissions
-}
-
-// splitScope splits a space-separated scope string.
-func splitScope(scope string) []string {
-	var scopes []string
-	current := ""
-	for _, c := range scope {
-		if c == ' ' {
-			if current != "" {
-				scopes = append(scopes, current)
-				current = ""
-			}
-		} else {
-			current += string(c)
-		}
-	}
-	if current != "" {
-		scopes = append(scopes, current)
-	}
-	return scopes
 }
 
 // parsePublicKey parses a PEM-encoded public key.

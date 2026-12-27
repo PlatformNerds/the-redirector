@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -228,6 +230,9 @@ func (c *Config) applyDefaults() {
 	}
 	setDefault(&c.Defaults.StatusCode, 301)
 
+	if c.Tracing != nil {
+		setDefault(&c.Tracing.SamplingRate, 1)
+	}
 	if rl := c.RateLimit; rl != nil {
 		setDefault(&rl.GlobalRPS, 10000)
 		setDefault(&rl.PerIPRPS, 100)
@@ -322,7 +327,7 @@ func (c *Config) Validate() error {
 }
 
 func (r *Rule) validate() error {
-	if r.Redirect.Status < 100 || r.Redirect.Status >= 600 {
+	if r.Redirect.Status < 200 || r.Redirect.Status >= 600 {
 		return fmt.Errorf("invalid HTTP status %d", r.Redirect.Status)
 	}
 	if len(r.Match.Conditions) > 0 {
@@ -369,6 +374,9 @@ func (r *Rule) validate() error {
 	return nil
 }
 
+// permissions are the values accepted in api_keys[].permissions.
+var permissions = []string{"read", "write", "reload", "admin", "stats:read", "stats:write"}
+
 func (c *Config) validateSettings() error {
 	s := c.Server
 	for name, port := range map[string]int{"port": s.Port, "management_port": s.ManagementPort} {
@@ -378,6 +386,19 @@ func (c *Config) validateSettings() error {
 	}
 	if s.MaxConnections < 0 || s.ReadTimeout < 0 || s.WriteTimeout < 0 || s.IdleTimeout < 0 || (s.DrainDelay != nil && *s.DrainDelay < 0) {
 		return errors.New("server: timeouts, delays and max_connections must not be negative")
+	}
+	if s.ManagementAddress != "" { // empty only in configs built in code
+		if _, err := netip.ParseAddr(s.ManagementAddress); err != nil && s.ManagementAddress != "localhost" {
+			return fmt.Errorf("server.management_address: %q is not an IP address", s.ManagementAddress)
+		}
+		if !s.ManagementIsLoopback() && !c.Auth.IsEnabled() && !s.InsecureManagement {
+			return fmt.Errorf("server.management_address: %s exposes the management API without auth; enable auth, use a loopback address, or set server.insecure_management: true to accept the risk", s.ManagementAddress)
+		}
+	}
+	if s.HealthAddress != "" {
+		if _, _, err := net.SplitHostPort(s.HealthAddress); err != nil {
+			return fmt.Errorf("server.health_address: %w", err)
+		}
 	}
 	if _, err := ParsePrefixes(s.TrustedProxies); err != nil {
 		return fmt.Errorf("server.trusted_proxies: %w", err)
@@ -397,13 +418,21 @@ func (c *Config) validateSettings() error {
 		}
 	}
 
-	if a := c.Auth; a != nil && a.Enabled {
+	if a := c.Auth; a.IsEnabled() {
+		if len(a.APIKeys) == 0 && len(a.AllowIPs) == 0 && (a.JWT == nil || !a.JWT.Enabled) {
+			return errors.New("auth is enabled but has no api_keys, jwt or allow_ips")
+		}
 		if _, err := ParsePrefixes(a.AllowIPs); err != nil {
 			return fmt.Errorf("auth.allow_ips: %w", err)
 		}
 		for _, k := range a.APIKeys {
 			if err := checkSecret(k.Key); err != nil {
 				return fmt.Errorf("auth.api_keys: key %q %w", k.Name, err)
+			}
+			for _, p := range k.Permissions {
+				if !slices.Contains(permissions, p) {
+					return fmt.Errorf("auth.api_keys: key %q has unknown permission %q", k.Name, p)
+				}
 			}
 		}
 		if a.JWT != nil && a.JWT.Enabled && a.JWT.PublicKey == "" {
@@ -423,6 +452,19 @@ func (c *Config) validateSettings() error {
 	}
 	return nil
 }
+
+// ManagementIsLoopback reports whether only local processes can reach the
+// management API.
+func (s ServerConfig) ManagementIsLoopback() bool {
+	if s.ManagementAddress == "localhost" {
+		return true
+	}
+	ip, err := netip.ParseAddr(s.ManagementAddress)
+	return err == nil && ip.IsLoopback()
+}
+
+// IsEnabled reports whether auth is configured and on. It accepts nil.
+func (a *AuthConfig) IsEnabled() bool { return a != nil && a.Enabled }
 
 func checkSecret(s string) error {
 	switch {

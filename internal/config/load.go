@@ -44,6 +44,20 @@ func ParseBytes(data []byte) (*Config, error) {
 	return finish(&cfg)
 }
 
+// ParseRules is ParseBytes for input that may only carry rules, their defaults
+// and a version. Any other section is an error rather than being ignored.
+func ParseRules(data []byte) (*Config, error) {
+	var cfg Config
+	if err := decode(data, &cfg, false); err != nil {
+		return nil, err
+	}
+	only := Config{Version: cfg.Version, ExpandEnv: cfg.ExpandEnv, Defaults: cfg.Defaults, Rules: cfg.Rules}
+	if !reflect.DeepEqual(cfg, only) {
+		return nil, errors.New("only version, defaults and rules can be set this way")
+	}
+	return ParseBytes(data)
+}
+
 // LoadDirectory loads path. A directory is walked recursively (hidden files
 // and directories are skipped) and its YAML files are merged in alphabetical
 // order: rules are concatenated, and every other section may be defined once.

@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -103,7 +104,7 @@ func TestExemptIPs(t *testing.T) {
 		GlobalBurst: 1,
 		PerIPRPS:    1,
 		PerIPBurst:  1,
-		ExemptIPs:   []string{"10.0.0.0/8", "192.168.1.100"},
+		ExemptIPs:   []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.1.100/32")},
 	}
 	l := New(cfg)
 	defer l.Close()
@@ -162,26 +163,96 @@ func TestPathLimits(t *testing.T) {
 	}
 }
 
-func TestTrustProxy(t *testing.T) {
-	cfg := &Config{
-		Enabled:    true,
-		GlobalRPS:  10000,
-		PerIPRPS:   5,
-		PerIPBurst: 5,
-		TrustProxy: true,
-	}
-	l := New(cfg)
-	defer l.Close()
-
+func request(peer, xff string) *fasthttp.RequestCtx {
 	ctx := &fasthttp.RequestCtx{}
 	ctx.Request.SetRequestURI("/test")
-	ctx.Request.Header.Set("X-Forwarded-For", "203.0.113.1, 10.0.0.1")
-	ctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345})
+	ctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP(peer), Port: 12345})
+	if xff != "" {
+		ctx.Request.Header.Set("X-Forwarded-For", xff)
+	}
+	return ctx
+}
 
-	// Get the client IP (should be from X-Forwarded-For)
-	ip := l.getClientIP(ctx)
-	if ip.String() != "203.0.113.1" {
-		t.Errorf("Expected IP from X-Forwarded-For, got %s", ip.String())
+func TestForgedForwardedForDoesNotBypassLimits(t *testing.T) {
+	l := New(&Config{
+		Enabled: true, PerIPRPS: 0.001, PerIPBurst: 3,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+		ExemptIPs:      []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
+	})
+	defer l.Close()
+
+	allowed := 0
+	for i := 0; i < 50; i++ {
+		// The attacker rotates the leftmost entry; the proxy appends the real one.
+		if l.Allow(request("127.0.0.1", fmt.Sprintf("8.8.8.%d, 203.0.113.9", i))) {
+			allowed++
+		}
+	}
+	if allowed != 3 {
+		t.Errorf("allowed %d of 50 with rotating X-Forwarded-For, want 3", allowed)
+	}
+	if l.Allow(request("127.0.0.1", "10.0.0.1, 203.0.113.9")) {
+		t.Error("a forged exempt address bypassed the limit")
+	}
+	if l.Allow(request("127.0.0.1", "203.0.113.9")) {
+		t.Error("client should still be limited")
+	}
+}
+
+func TestClientMapIsBoundedAndEvictsIdleFirst(t *testing.T) {
+	l := New(&Config{Enabled: true, PerIPRPS: 0.001, PerIPBurst: 1})
+	defer l.Close()
+	l.maxClients = 10
+	for i := 0; i < 100; i++ {
+		l.Allow(request("192.0.2.200", "")) // stays in use
+		l.Allow(request(fmt.Sprintf("192.0.2.%d", i), ""))
+	}
+	if n := l.Stats().ActiveIPLimiters; n != 10 {
+		t.Errorf("tracking %d clients, want 10", n)
+	}
+	if l.Allow(request("192.0.2.200", "")) {
+		t.Error("an active client was evicted and got a fresh allowance")
+	}
+}
+
+func TestIPv6ClientsShareA64(t *testing.T) {
+	l := New(&Config{Enabled: true, PerIPRPS: 0.001, PerIPBurst: 1})
+	defer l.Close()
+	if !l.Allow(request("2001:db8::1", "")) || l.Allow(request("2001:db8::2", "")) {
+		t.Error("addresses in one /64 must share a limit")
+	}
+	if !l.Allow(request("2001:db8:0:1::1", "")) {
+		t.Error("another /64 has its own limit")
+	}
+}
+
+func TestLimitedClientDoesNotConsumeGlobalLimit(t *testing.T) {
+	var scopes []string
+	l := New(&Config{
+		Enabled: true, GlobalRPS: 0.001, GlobalBurst: 2, PerIPRPS: 0.001, PerIPBurst: 1,
+		OnLimited: func(s string) { scopes = append(scopes, s) },
+	})
+	defer l.Close()
+	for i := 0; i < 20; i++ {
+		l.Allow(request("192.0.2.1", ""))
+	}
+	if !l.Allow(request("192.0.2.2", "")) {
+		t.Error("a noisy client used up the global limit")
+	}
+	if len(scopes) != 19 || scopes[0] != "per_ip" {
+		t.Errorf("scopes = %v", scopes)
+	}
+}
+
+func TestLongestPathPatternWins(t *testing.T) {
+	l := New(&Config{Enabled: true, PathLimits: []PathLimit{
+		{Path: "/*", RPS: 0.001, Burst: 100}, {Path: "/api/*", RPS: 0.001, Burst: 1},
+	}})
+	defer l.Close()
+	ctx := request("192.0.2.1", "")
+	ctx.Request.SetRequestURI("/api/x")
+	if !l.Allow(ctx) || l.Allow(ctx) {
+		t.Error("the /api/* limit should apply")
 	}
 }
 
