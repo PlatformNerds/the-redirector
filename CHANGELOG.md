@@ -2,7 +2,7 @@
 
 Versions follow [semantic versioning](https://semver.org/).
 
-## [1.0.0] - Unreleased
+## [1.0.0] - YYYY-MM-DD (placeholder: the owner sets the release date)
 
 This release fixes security problems in every 0.x version. Upgrade as soon as you
 can, and read [Migrating from 0.x](#migrating-from-0x) first: several defaults and
@@ -138,5 +138,9 @@ and so on. `config.existingConfigMap` is `existingConfigMap`, and `config.inline
 gone, since `config` takes everything. Keys must be references like `${NAME}`. The
 management service is off by default; see
 [DEPLOYMENT.md](docs/DEPLOYMENT.md#kubernetes-with-helm).
+
+Values with the old names are refused, and all of them are listed. Probes use the port
+`health` instead of `management`. After `helm upgrade --reuse-values`, the defaults of the
+old chart count as your values; use `--reset-then-reuse-values`.
 
 **Image.** It is `ghcr.io/platformnerds/the-redirector`.

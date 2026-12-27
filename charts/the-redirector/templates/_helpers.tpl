@@ -101,3 +101,47 @@ The configuration file: .Values.config with the addresses set by the chart
 {{- $_ := set $server "health_address" (printf ":%v" .Values.healthPort) }}
 {{- toYaml $config }}
 {{- end }}
+
+{{/*
+Fails for values of the 0.x chart. Ignoring them would install something else
+than what they say, without redirects or without protection.
+*/}}
+{{- define "the-redirector.refuseOldValues" -}}
+{{- $old := list }}
+{{- $renamed := dict
+  "" (list "inline" "existingConfigMap" "rateLimit")
+  "server" (list "managementPort" "readTimeout" "writeTimeout" "maxConnections")
+  "defaults" (list "statusCode" "preserveQuery")
+  "stats" (list "bufferSize" "samplingRate")
+  "auth" (list "apiKeys" "allowIPs")
+  "tracing" (list "serviceName" "samplingRate")
+}}
+{{- range $section, $keys := $renamed }}
+{{- $values := $.Values.config }}
+{{- $path := "config" }}
+{{- if $section }}
+{{- $values = get $.Values.config $section | default dict }}
+{{- $path = printf "config.%s" $section }}
+{{- end }}
+{{- range $keys }}
+{{- if hasKey $values . }}
+{{- $old = append $old (printf "%s.%s" $path .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not .Values.managementService.enabled }}
+{{- $management := list "management" (toString .Values.config.server.management_port) }}
+{{- range $name := list "livenessProbe" "readinessProbe" }}
+{{- $port := dig "httpGet" "port" "" (get $.Values $name | default dict) }}
+{{- if has (toString $port) $management }}
+{{- $old = append $old (printf "%s.httpGet.port (use \"health\")" $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if eq .Values.image.repository "ghcr.io/jamengual/the-redirector" }}
+{{- $old = append $old "image.repository" }}
+{{- end }}
+{{- if $old }}
+{{- fail (printf "\n\nThese values are from the 0.x chart and have another name or meaning now:\n  %s\nSee https://github.com/PlatformNerds/the-redirector/blob/main/CHANGELOG.md#migrating-from-0x\nIf you did not set them, use \"helm upgrade --reset-then-reuse-values\" instead of --reuse-values." (join "\n  " $old)) }}
+{{- end }}
+{{- end }}

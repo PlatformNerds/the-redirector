@@ -186,3 +186,41 @@ func TestDocumentedValues(t *testing.T) {
 		t.Errorf("found %d examples, want 2", n)
 	}
 }
+
+// Values for 0.x would otherwise be ignored, or crash the pods.
+func TestOldValuesAreRefused(t *testing.T) {
+	for values, want := range map[string]string{
+		`config: {inline: "rules: []"}`:                              "config.inline",
+		`config: {existingConfigMap: mine}`:                          "config.existingConfigMap",
+		`{existingConfigMap: new, config: {existingConfigMap: old}}`: "config.existingConfigMap",
+		`config: {server: {managementPort: 8081}}`:                   "config.server.managementPort",
+		`config: {defaults: {statusCode: 302}}`:                      "config.defaults.statusCode",
+		`config: {stats: {bufferSize: 5}}`:                           "config.stats.bufferSize",
+		`config: {auth: {allowIPs: [10.0.0.0/8]}}`:                   "config.auth.allowIPs",
+		`config: {rateLimit: {enabled: true}}`:                       "config.rateLimit",
+		`livenessProbe: {httpGet: {port: management}}`:               "livenessProbe",
+		`readinessProbe: {httpGet: {port: 8081}}`:                    "readinessProbe",
+		`image: {repository: ghcr.io/jamengual/the-redirector}`:      "image.repository",
+	} {
+		_, failure := render(t, values)
+		if !strings.Contains(failure, want) || !strings.Contains(failure, "CHANGELOG.md#migrating-from-0x") {
+			t.Errorf("%s: error %q, want %q", values, failure, want)
+		}
+	}
+
+	// All of them at once, as after "helm upgrade --reuse-values"
+	old, err := os.ReadFile("testdata/values-0.3.0.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, failure := render(t, string(old))
+	for _, want := range []string{"config.inline", "config.server.readTimeout", "config.tracing.serviceName", "readinessProbe", "--reset-then-reuse-values"} {
+		if !strings.Contains(failure, want) {
+			t.Errorf("no %q in %q", want, failure)
+		}
+	}
+
+	if _, failure := render(t, exposed+"livenessProbe: {httpGet: {port: management}}\n"); failure != "" {
+		t.Errorf("the management port is reachable in this case: %s", failure)
+	}
+}

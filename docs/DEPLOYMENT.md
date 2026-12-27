@@ -101,8 +101,10 @@ Installing fails if the service is enabled without authentication, or if a key i
 written into `config`, which ends up in a ConfigMap.
 
 **Several replicas.** Pushing rules to a Service updates only one of its pods. Put
-the rules in the values, or run `redirector-sync` as a sidecar that writes a file;
-see [ARCHITECTURE.md](ARCHITECTURE.md#deployment-patterns).
+the rules in the values, or in a ConfigMap named by `existingConfigMap`. To use
+`redirector-sync` with several replicas, run it as a sidecar that writes a file; see
+[ARCHITECTURE.md](ARCHITECTURE.md#deployment-patterns). The chart has no setting for
+sidecars, so this needs manifests of your own.
 
 **NetworkPolicy.** Redirect traffic and probes are open; the management port is
 only open to `networkPolicy.managementFrom`. This needs a network plugin that
