@@ -1,0 +1,16 @@
+rules:
+  - id: spring-sale
+    match:
+      type: exact
+      path: /promo/spring
+    redirect:
+      to: https://example.com/spring-sale
+      status: 302
+
+  - id: black-friday
+    match:
+      type: prefix
+      path: /campaign/bf/
+    redirect:
+      to: https://shop.example.com/black-friday/
+      preserve_path: true

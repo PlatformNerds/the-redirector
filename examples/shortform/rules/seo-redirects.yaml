@@ -1,0 +1,10 @@
+# Rules owned by the SEO team. An included file may only contain rules.
+rules:
+  - /index.html -> https://example.com/
+  - id: seo-category
+    match:
+      type: regex
+      pattern: ^/c/(\d+)-(.+)$
+    redirect:
+      to: https://shop.example.com/category/$2?id=$1
+      status: 301

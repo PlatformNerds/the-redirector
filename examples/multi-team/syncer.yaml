@@ -1,0 +1,34 @@
+# redirector-sync merging the rules of two teams from local files.
+# Try it from this directory:
+#
+#   redirector-sync -config syncer.yaml -dry-run
+#
+# or deliver to a redirector on this machine whose config enables auth:
+#
+#   REDIRECTOR_API_KEY=... redirector-sync -config syncer.yaml
+
+sync_interval: 60s
+
+sources:
+  - name: marketing
+    type: file
+    prefix: marketing  # rule "spring-sale" becomes "marketing/spring-sale"
+    allowed_paths: [/promo/, /campaign/]
+    config:
+      path: marketing.yaml
+
+  - name: engineering
+    type: file
+    prefix: eng
+    allowed_paths: [/docs/, /api/]
+    config:
+      path: engineering.yaml
+
+merge:
+  conflict_resolution: error
+  require_prefix: true
+
+targets:
+  - name: local
+    url: ${REDIRECTOR_URL:-http://127.0.0.1:8081}
+    api_key: ${REDIRECTOR_API_KEY:-}

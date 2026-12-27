@@ -1,0 +1,17 @@
+rules:
+  - id: docs-v2
+    match:
+      type: prefix
+      path: /docs/v1/
+    redirect:
+      to: https://docs.example.com/v2/
+      preserve_path: true
+      status: 301
+
+  - id: api-deprecation
+    match:
+      type: regex
+      pattern: ^/api/v1/(.+)$
+    redirect:
+      to: https://api.example.com/v2/$1
+      status: 307

@@ -1,13 +1,16 @@
-# Config-syncer configuration example
-# This service fetches configuration from various sources and pushes
-# to multiple redirector instances.
+# redirector-sync with remote sources: S3, GitHub and a local file.
+# See syncer.yaml in this directory for a version that runs without accounts.
+#
+# ${VAR} is replaced by the environment variable. An unset one is an error;
+# ${VAR:-default} provides a default.
 
 # How often to check for config updates
 sync_interval: 60s
 
 # Retry configuration for failed pushes
-retry_attempts: 3
-retry_delay: 1s  # Exponential backoff applied
+retry:
+  attempts: 3
+  delay: 1s  # Exponential backoff applied
 
 # =============================================================================
 # MULTI-TEAM CONFIGURATION EXAMPLE
@@ -45,12 +48,11 @@ sources:
       - "/api/"
       - "/dev/"
     config:
-      owner: myorg
-      repo: engineering-redirects
+      repository: myorg/engineering-redirects
       path: config/rules.yaml
-      ref: main
       strategy: branch
-      # token: ${GITHUB_TOKEN}
+      ref: main
+      token: ${GITHUB_TOKEN}
 
   # ─────────────────────────────────────────────────────────────────────────────
   # SUPPORT TEAM - S3 bucket managed by support
@@ -74,7 +76,7 @@ sources:
   - name: platform
     type: file
     prefix: "platform"
-    priority: 100  # Highest priority - wins conflicts
+    priority: 100  # Highest: wins if conflict_resolution is "priority"
     # No allowed_paths = can define rules for any path
     config:
       path: /etc/redirector/platform-rules.yaml
@@ -86,11 +88,8 @@ merge:
   # How to handle when two sources define rules for the same path:
   # - "error": Fail the sync (safest - forces teams to coordinate)
   # - "priority": Higher priority source wins
-  # - "first": First source to define the path wins
+  # - "first": The source listed first in this file wins
   conflict_resolution: error
-
-  # Validate merged config before pushing to targets
-  validate_before_push: true
 
   # Require all sources to have a prefix (recommended for multi-team)
   require_prefix: true
@@ -98,6 +97,8 @@ merge:
 # =============================================================================
 # TARGETS - Redirector instances to push merged config to
 # =============================================================================
+# The API key needs the "write" permission. The management API of a redirector
+# listens on 127.0.0.1 unless server.management_address says otherwise.
 targets:
   - name: redirector-prod-1
     url: http://redirector-prod-1:8081
@@ -118,23 +119,17 @@ targets:
 # WEBHOOK SERVER
 # =============================================================================
 # Receives push events from GitHub/GitLab to trigger immediate sync
-webhook_port: 8082
-webhook_secret: ${WEBHOOK_SECRET}
+webhook:
+  enabled: true
+  port: 8082
+  secret: ${WEBHOOK_SECRET}  # Required, at least 16 characters
 
 # =============================================================================
-# SINGLE-SOURCE CONFIGURATION EXAMPLE (simpler setup)
+# MONITORING - /status and /metrics
 # =============================================================================
-# If you don't need multi-team, use a simpler config:
-#
-# sources:
-#   - name: main
-#     type: file
-#     config:
-#       path: /etc/redirector/config.yaml
-#
-# targets:
-#   - name: redirector
-#     url: http://localhost:8081
+monitoring:
+  address: 127.0.0.1:8083
+  # token: ${MONITORING_TOKEN}  # Required for other than loopback addresses
 
 # =============================================================================
 # TEAM CONFIG FILE EXAMPLES

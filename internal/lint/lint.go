@@ -83,6 +83,7 @@ func New(cfg *config.Config) *Linter {
 // Lint runs all checks and returns the result.
 func (l *Linter) Lint() *Result {
 	result := &Result{
+		Issues:     []Issue{},
 		RulesCount: len(l.cfg.Rules),
 	}
 
@@ -157,7 +158,8 @@ func (l *Linter) checkOverlappingPatterns() []Issue {
 
 // detectOverlap checks if two rules may match the same paths.
 func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
-	if !hostsOverlap(r1, r2) {
+	// A rule for a host takes precedence over one for all hosts.
+	if !strings.EqualFold(r1.Match.Host, r2.Match.Host) {
 		return ""
 	}
 	// Exact matches don't overlap unless identical
@@ -191,11 +193,12 @@ func (l *Linter) detectOverlap(r1, r2 config.Rule) string {
 	}
 
 	// Glob catch-all overlaps
-	if r1.Match.Type == config.MatchTypeGlob && strings.Contains(r1.Match.Pattern, "**") {
-		return fmt.Sprintf("Glob pattern '%s' may catch paths meant for other rules", r1.Match.Pattern)
-	}
-	if r2.Match.Type == config.MatchTypeGlob && strings.Contains(r2.Match.Pattern, "**") {
-		return fmt.Sprintf("Glob pattern '%s' may catch paths meant for other rules", r2.Match.Pattern)
+	for _, pair := range [][2]config.Rule{{r1, r2}, {r2, r1}} {
+		glob, other := pair[0].Match, pair[1].Match
+		base, found := strings.CutSuffix(glob.Pattern, "/**")
+		if glob.Type == config.MatchTypeGlob && found && (base == "" || config.PrefixMatches(base, other.Path+other.Pattern)) {
+			return fmt.Sprintf("Glob pattern '%s' may catch paths meant for other rules", glob.Pattern)
+		}
 	}
 
 	return ""
@@ -214,7 +217,7 @@ func (l *Linter) checkGreedyPatterns() []Issue {
 		switch rule.Match.Type {
 		case config.MatchTypeGlob:
 			if rule.Match.Pattern == "/**" || rule.Match.Pattern == "/*" {
-				if rule.Priority >= 0 {
+				if rule.Priority >= 0 && rule.Match.Host == "" {
 					issues = append(issues, Issue{
 						Severity:   SeverityWarning,
 						RuleID:     rule.ID,
@@ -235,7 +238,7 @@ func (l *Linter) checkGreedyPatterns() []Issue {
 			}
 
 		case config.MatchTypePrefix:
-			if rule.Match.Path == "/" && rule.Priority >= 0 {
+			if rule.Match.Path == "/" && rule.Match.Host == "" && rule.Priority >= 0 {
 				issues = append(issues, Issue{
 					Severity:   SeverityWarning,
 					RuleID:     rule.ID,
