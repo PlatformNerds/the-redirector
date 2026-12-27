@@ -2,9 +2,10 @@ package config
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,76 +54,65 @@ func ParseShortForm(line string) (*ShortFormRule, error) {
 		Status:      301, // Default
 	}
 
-	// Parse host:path format
-	if idx := strings.Index(rule.Source, ":"); idx > 0 && !strings.HasPrefix(rule.Source, "/") {
-		// Check if it looks like host:path (not just a path with colon)
-		potentialHost := rule.Source[:idx]
-		if !strings.Contains(potentialHost, "/") {
-			rule.Host = potentialHost
-			rule.Source = rule.Source[idx+1:]
-		}
-	}
-
-	// Parse options if present
+	rule.splitHost()
 	if matches[3] != "" {
-		options := strings.Split(matches[3], ",")
-		for _, opt := range options {
-			opt = strings.TrimSpace(strings.ToLower(opt))
-			switch opt {
-			case "preserve_path", "preservepath":
-				rule.PreservePath = true
-			case "preserve_query", "preservequery":
-				rule.PreserveQuery = true
-			default:
-				// Try to parse as status code
-				if status, err := strconv.Atoi(opt); err == nil && status >= 100 && status < 600 {
-					rule.Status = status
-				}
-			}
+		if err := rule.applyOptions(strings.Split(matches[3], ",")); err != nil {
+			return nil, err
 		}
 	}
-
 	return rule, nil
+}
+
+// splitHost moves the host of a "host:/path" source into its own field.
+func (s *ShortFormRule) splitHost() {
+	if strings.HasPrefix(s.Source, "/") || strings.HasPrefix(s.Source, "^") {
+		return
+	}
+	if host, path, ok := strings.Cut(s.Source, ":"); ok && host != "" && !strings.Contains(host, "/") {
+		s.Host, s.Source = host, path
+	}
+}
+
+func (s *ShortFormRule) applyOptions(options []string) error {
+	for _, opt := range options {
+		switch opt = strings.ToLower(strings.TrimSpace(opt)); opt {
+		case "":
+		case "preserve_path", "preservepath":
+			s.PreservePath = true
+		case "preserve_query", "preservequery":
+			s.PreserveQuery = true
+		default:
+			status, err := strconv.Atoi(opt)
+			if err != nil || status < 100 || status >= 600 {
+				return fmt.Errorf("unknown option %q in rule for %s", opt, s.Source)
+			}
+			s.Status = status
+		}
+	}
+	return nil
 }
 
 // ToRule converts a ShortFormRule to a full Rule.
 func (s *ShortFormRule) ToRule(id string) Rule {
-	// Determine match type from source pattern
-	matchType := MatchTypeExact
-	path := s.Source
-	pattern := ""
-
-	if strings.Contains(s.Source, "*") {
-		// Glob pattern
-		matchType = MatchTypeGlob
-		pattern = s.Source
-		path = ""
-	} else if strings.HasPrefix(s.Source, "^") || strings.Contains(s.Source, "(") {
-		// Regex pattern
-		matchType = MatchTypeRegex
-		pattern = s.Source
-		path = ""
-	} else if strings.HasSuffix(s.Source, "/") && len(s.Source) > 1 {
-		// Prefix match (ends with /)
-		matchType = MatchTypePrefix
+	match := Match{Host: s.Host}
+	switch {
+	case strings.HasPrefix(s.Source, "^") || strings.Contains(s.Source, "("):
+		match.Type, match.Pattern = MatchTypeRegex, s.Source
+	case strings.Contains(s.Source, "*"):
+		match.Type, match.Pattern = MatchTypeGlob, s.Source
+	case s.Source == "/" && s.PreservePath: // a whole host
+		match.Type, match.Path = MatchTypePrefix, s.Source
+	case strings.HasSuffix(s.Source, "/") && len(s.Source) > 1:
+		match.Type, match.Path = MatchTypePrefix, s.Source
+	default:
+		match.Type, match.Path = MatchTypeExact, s.Source
 	}
 
-	preserveQuery := s.PreserveQuery
-	return Rule{
-		ID: id,
-		Match: Match{
-			Type:    matchType,
-			Path:    path,
-			Pattern: pattern,
-			Host:    s.Host,
-		},
-		Redirect: Redirect{
-			Status:        s.Status,
-			To:            s.Destination,
-			PreservePath:  s.PreservePath,
-			PreserveQuery: &preserveQuery,
-		},
+	redirect := Redirect{Status: s.Status, To: s.Destination, PreservePath: s.PreservePath}
+	if s.PreserveQuery { // otherwise inherit defaults.preserve_query
+		redirect.PreserveQuery = &s.PreserveQuery
 	}
+	return Rule{ID: id, Match: match, Redirect: redirect}
 }
 
 // ParseCSVLine parses a CSV rule line.
@@ -151,263 +141,72 @@ func ParseCSVLine(line string) (*ShortFormRule, error) {
 		Status:      301, // Default
 	}
 
-	// Parse host:path format in source
-	if idx := strings.Index(rule.Source, ":"); idx > 0 && !strings.HasPrefix(rule.Source, "/") {
-		potentialHost := rule.Source[:idx]
-		if !strings.Contains(potentialHost, "/") {
-			rule.Host = potentialHost
-			rule.Source = rule.Source[idx+1:]
-		}
+	rule.splitHost()
+	if err := rule.applyOptions(parts[2:]); err != nil {
+		return nil, err
 	}
-
-	// Parse remaining fields
-	for i := 2; i < len(parts); i++ {
-		opt := strings.TrimSpace(strings.ToLower(parts[i]))
-		switch opt {
-		case "preserve_path", "preservepath":
-			rule.PreservePath = true
-		case "preserve_query", "preservequery":
-			rule.PreserveQuery = true
-		default:
-			// Try to parse as status code
-			if status, err := strconv.Atoi(opt); err == nil && status >= 100 && status < 600 {
-				rule.Status = status
-			}
-		}
-	}
-
 	return rule, nil
 }
 
-// LoadCSVFile loads rules from a CSV file.
+// LoadCSVFile loads rules from a CSV file. Environment variables are not
+// expanded in CSV files.
 func LoadCSVFile(path string) ([]Rule, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening CSV file: %w", err)
 	}
 	defer file.Close()
+	return parseCSV(file)
+}
 
+func parseCSV(in io.Reader) ([]Rule, error) {
 	var rules []Rule
-	scanner := bufio.NewScanner(file)
-	lineNum := 0
-
-	for scanner.Scan() {
-		lineNum++
-		line := scanner.Text()
-
-		shortForm, err := ParseCSVLine(line)
+	scanner := bufio.NewScanner(in)
+	for lineNum := 1; scanner.Scan(); lineNum++ {
+		short, err := ParseCSVLine(scanner.Text())
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", lineNum, err)
 		}
-		if shortForm == nil {
-			continue // Skip empty/comment lines
+		if short == nil {
+			continue // empty line or comment
 		}
-
-		// Generate ID from source path
-		id := generateRuleID(shortForm.Source, lineNum)
-		rules = append(rules, shortForm.ToRule(id))
+		rule := short.ToRule(generateRuleID(short.Host, short.Source, lineNum))
+		rule.generatedID = true
+		rules = append(rules, rule)
 	}
-
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("reading CSV file: %w", err)
+		return nil, fmt.Errorf("reading CSV: %w", err)
 	}
-
 	return rules, nil
 }
 
-// LoadRulesFile loads rules from either CSV or YAML file based on extension.
-func LoadRulesFile(path string) ([]Rule, error) {
-	ext := strings.ToLower(filepath.Ext(path))
-
-	switch ext {
-	case ".csv":
-		return LoadCSVFile(path)
-	case ".yaml", ".yml":
-		cfg, err := Load(path)
-		if err != nil {
-			return nil, err
-		}
-		return cfg.Rules, nil
-	default:
-		return nil, fmt.Errorf("unsupported file extension: %s (use .csv, .yaml, or .yml)", ext)
+// generateRuleID creates a readable rule ID from the host and source path.
+func generateRuleID(host, source string, lineNum int) string {
+	id := strings.NewReplacer("/", "-", "*", "x", "^", "", "$", "", "(", "", ")", "").
+		Replace(strings.TrimPrefix(source, "/"))
+	if host != "" {
+		id = strings.TrimSuffix(host+"-"+id, "-")
 	}
-}
-
-// generateRuleID creates a rule ID from the source path.
-func generateRuleID(source string, lineNum int) string {
-	// Clean up the source to make a reasonable ID
-	id := strings.TrimPrefix(source, "/")
-	id = strings.ReplaceAll(id, "/", "-")
-	id = strings.ReplaceAll(id, "*", "x")
-	id = strings.ReplaceAll(id, "^", "")
-	id = strings.ReplaceAll(id, "$", "")
-	id = strings.ReplaceAll(id, "(", "")
-	id = strings.ReplaceAll(id, ")", "")
-
 	if id == "" {
 		id = fmt.Sprintf("rule-%d", lineNum)
 	}
-
 	return id
 }
 
-// FlexibleRule can unmarshal from either a full Rule object or a short-form string.
-type FlexibleRule struct {
-	Rule
-}
-
-// UnmarshalYAML implements custom YAML unmarshaling for FlexibleRule.
-// It accepts both full rule objects and short-form strings.
-func (f *FlexibleRule) UnmarshalYAML(value *yaml.Node) error {
-	// Try as string first (short-form)
+// UnmarshalYAML accepts a full rule mapping or a short-form string.
+func (r *Rule) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind == yaml.ScalarNode {
-		shortForm, err := ParseShortForm(value.Value)
+		short, err := ParseShortForm(value.Value)
 		if err != nil {
 			return err
 		}
-		if shortForm == nil {
-			return fmt.Errorf("empty rule")
+		if short == nil {
+			return errors.New("empty rule")
 		}
-		f.Rule = shortForm.ToRule(generateRuleID(shortForm.Source, value.Line))
+		*r = short.ToRule(generateRuleID(short.Host, short.Source, value.Line))
+		r.generatedID = true
 		return nil
 	}
-
-	// Otherwise, parse as full Rule object
-	type rawRule Rule // Avoid recursion
-	var r rawRule
-	if err := value.Decode(&r); err != nil {
-		return err
-	}
-	f.Rule = Rule(r)
-	return nil
-}
-
-// FlexibleConfig is like Config but supports flexible rule formats.
-type FlexibleConfig struct {
-	Version      string           `yaml:"version"`
-	Server       ServerConfig     `yaml:"server"`
-	Defaults     DefaultConfig    `yaml:"defaults"`
-	Stats        *StatsConfig     `yaml:"stats"`
-	Auth         *AuthConfig      `yaml:"auth"`
-	Tracing      *TracingConfig   `yaml:"tracing"`
-	RateLimit    *RateLimitConfig `yaml:"rate_limit"`
-	Rules        []FlexibleRule   `yaml:"rules"`
-	RulesInclude []string         `yaml:"rules_include"`
-}
-
-// ToConfig converts FlexibleConfig to regular Config.
-func (f *FlexibleConfig) ToConfig() *Config {
-	rules := make([]Rule, len(f.Rules))
-	for i, fr := range f.Rules {
-		rules[i] = fr.Rule
-	}
-
-	return &Config{
-		Version:   f.Version,
-		Server:    f.Server,
-		Defaults:  f.Defaults,
-		Stats:     f.Stats,
-		Auth:      f.Auth,
-		Tracing:   f.Tracing,
-		RateLimit: f.RateLimit,
-		Rules:     rules,
-	}
-}
-
-// LoadFlexible loads a config file with support for short-form rules and includes.
-func LoadFlexible(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading config file: %w", err)
-	}
-
-	// Expand environment variables
-	expanded := os.ExpandEnv(string(data))
-
-	var fcfg FlexibleConfig
-	if err := yaml.Unmarshal([]byte(expanded), &fcfg); err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
-	}
-
-	// Get directory of config file for relative paths
-	baseDir := filepath.Dir(path)
-
-	// Load included rule files
-	for _, includePath := range fcfg.RulesInclude {
-		// Resolve relative paths
-		if !filepath.IsAbs(includePath) {
-			includePath = filepath.Join(baseDir, includePath)
-		}
-
-		includedRules, err := LoadRulesFile(includePath)
-		if err != nil {
-			return nil, fmt.Errorf("loading included rules from %s: %w", includePath, err)
-		}
-
-		// Append as FlexibleRules
-		for _, r := range includedRules {
-			fcfg.Rules = append(fcfg.Rules, FlexibleRule{Rule: r})
-		}
-	}
-
-	cfg := fcfg.ToConfig()
-
-	// Apply defaults and validate
-	cfg.applyDefaults()
-
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("validating config: %w", err)
-	}
-
-	return cfg, nil
-}
-
-// RulesConfig extends Config to support rule includes.
-type RulesConfig struct {
-	Config       `yaml:",inline"`
-	RulesInclude []string `yaml:"rules_include"` // Paths to CSV or YAML files to include
-}
-
-// LoadWithIncludes loads a config file and processes any rule includes.
-func LoadWithIncludes(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading config file: %w", err)
-	}
-
-	// Expand environment variables
-	expanded := os.ExpandEnv(string(data))
-
-	// First, try to parse as RulesConfig to check for includes
-	var rcfg RulesConfig
-	if err := yaml.Unmarshal([]byte(expanded), &rcfg); err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
-	}
-
-	// Get directory of config file for relative paths
-	baseDir := filepath.Dir(path)
-
-	// Load included rule files
-	for _, includePath := range rcfg.RulesInclude {
-		// Resolve relative paths
-		if !filepath.IsAbs(includePath) {
-			includePath = filepath.Join(baseDir, includePath)
-		}
-
-		includedRules, err := LoadRulesFile(includePath)
-		if err != nil {
-			return nil, fmt.Errorf("loading included rules from %s: %w", includePath, err)
-		}
-
-		rcfg.Rules = append(rcfg.Rules, includedRules...)
-	}
-
-	// Apply defaults and validate
-	rcfg.applyDefaults()
-
-	if err := rcfg.Validate(); err != nil {
-		return nil, fmt.Errorf("validating config: %w", err)
-	}
-
-	return &rcfg.Config, nil
+	type rawRule Rule // avoid recursion
+	return value.Decode((*rawRule)(r))
 }

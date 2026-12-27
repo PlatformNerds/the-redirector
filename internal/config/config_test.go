@@ -127,9 +127,7 @@ rules:
 }
 
 func TestValidate_NoRules(t *testing.T) {
-	cfg := &Config{
-		Rules: []Rule{},
-	}
+	cfg := &Config{}
 
 	err := cfg.Validate()
 	if err == nil {
