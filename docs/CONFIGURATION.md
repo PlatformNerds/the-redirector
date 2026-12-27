@@ -408,6 +408,7 @@ rules_include:
 | Type | string | `type` | **(required)** | Source type (see below) |
 | Enabled | bool | `enabled` | `true` | Use this source |
 | Prefix | string | `prefix` | `""` | Auto-prepended to all rule IDs from this source |
+| Timeout | duration | `timeout` | `30s` | Limit for each fetch, for any type. The last good version is used if it is exceeded |
 | Priority | int | `priority` | `0` | Rules of a higher source always win over those of a lower one. The highest is tried first in failover |
 | AllowedPaths | array | `allowed_paths` | `[]` | Paths that this source may define rules for. Regex and glob rules must start with a fixed part inside one of them |
 | Config | map | `config` | `{}` | Source-specific configuration (see per-type sections) |

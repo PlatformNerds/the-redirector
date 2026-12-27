@@ -188,7 +188,7 @@ func (g *GCSSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 			case <-g.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := g.hasChanged(ctx)
+				changed, err := bounded(ctx, g.hasChanged)
 				if err != nil {
 					log.Error().Err(err).Msg("Error checking GCS for changes")
 					continue
@@ -198,7 +198,7 @@ func (g *GCSSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 					continue
 				}
 
-				cfg, err := g.Fetch(ctx)
+				cfg, err := bounded(ctx, g.Fetch)
 				if err != nil {
 					log.Error().Err(err).Msg("Error fetching config from GCS")
 					continue

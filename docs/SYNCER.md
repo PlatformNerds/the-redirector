@@ -67,8 +67,12 @@ accounts.
   must start with a fixed part, such as `^/promo/`.
 - Only rules are taken from the sources. Server, auth and other settings in them are
   ignored, and `${VAR}` in them is not expanded.
-- A source that fails is replaced by its last good version. If there is none since
-  `redirector-sync` started, the sync fails, so that no team's rules disappear.
+- A source that fails, does not answer within its `timeout`, or has lint errors is
+  replaced by its last good version, and the other teams' updates continue. If there is
+  no good version since `redirector-sync` started, the sync fails, so that no team's
+  rules disappear.
+- Errors that only exist in the combination of all rules, such as a loop between two
+  teams, fail the sync. The message names the sources.
 
 ## Conflict Resolution Modes
 
@@ -178,6 +182,9 @@ A request without a valid signature or token gets a 403. The secret is mandatory
 has at least 16 characters, for example from `openssl rand -hex 32`. A valid webhook
 starts a sync of all sources; the revision that is used still depends on `strategy`.
 
+The response has the `status` `ok`; `degraded` if a source could not be used and its last
+good version stays in place; or `lint_failed` with a 422 and the issues.
+
 ---
 
 ## Monitoring
@@ -191,13 +198,22 @@ monitoring:
   token: ${MONITORING_TOKEN}
 ```
 
+`/health` needs no token and reports a `status`:
+
+- `healthy`
+- `degraded` if the last sync failed or a source could not be used, for example because
+  it did not answer in time. `/status` and the log say which one and why
+- `stalled`, with a 503, if a sync takes longer than all timeouts together
+
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `redirector_sync_sync_total` | Counter | status | Syncs |
 | `redirector_sync_sync_duration_seconds` | Histogram | status | Duration of syncs |
 | `redirector_sync_last_sync_timestamp_seconds` | Gauge | | Time of the last sync |
 | `redirector_sync_last_sync_success` | Gauge | | 1 if it succeeded, else 0 |
-| `redirector_sync_fetch_total` | Counter | source, status | Fetches |
+| `redirector_sync_source_up` | Gauge | source | 1 if the source delivered valid rules the last time, else 0 |
+| `redirector_sync_source_last_success_timestamp_seconds` | Gauge | source | When it last did |
+| `redirector_sync_fetch_total` | Counter | source, status | Fetches; the status is `success`, `failure` or `timeout` |
 | `redirector_sync_fetch_duration_seconds` | Histogram | source | Duration of fetches |
 | `redirector_sync_push_total` | Counter | target, status | Pushes |
 | `redirector_sync_push_duration_seconds` | Histogram | target | Duration of pushes |
@@ -223,7 +239,7 @@ monitoring:
 
 ## Config Linting
 
-Validate configuration and detect issues before deployment. Lint is integrated into `redirector-sync` and also runs automatically during sync (errors block sync, warnings are logged).
+Validate configuration and detect issues before deployment. Lint is integrated into `redirector-sync` and also runs during each sync. A source with errors is not used, and warnings are logged at debug level.
 
 ```bash
 # Basic validation
@@ -489,7 +505,9 @@ fi
 
 #### Webhook Response
 
-When the syncer receives a webhook and the fetched config has lint errors, the response includes the full issue list (instead of a generic "Sync failed"):
+If lint errors block a sync that a webhook started, the response lists them. That
+happens if they only exist in the merged rules, or if the source has no last good
+version:
 
 ```
 POST /webhook → HTTP 422 Unprocessable Entity
@@ -497,12 +515,14 @@ POST /webhook → HTTP 422 Unprocessable Entity
 ```json
 {
   "status": "lint_failed",
-  "source": "github-primary",
-  "message": "lint errors found in config from source github-primary (1 errors)",
+  "source": "merged",
+  "sources": ["engineering", "marketing"],
+  "message": "1 lint errors in the merged rules of engineering, marketing, first: Circular redirect detected: old-home -> new-home -> old-home",
   "issues": [
     {
       "severity": "error",
       "rule_id": "old-home",
+      "rule_ids": ["old-home", "new-home"],
       "message": "Circular redirect detected: old-home -> new-home -> old-home",
       "suggestion": "Remove one rule from the chain or change a destination to break the cycle"
     }
@@ -516,7 +536,7 @@ This lets CI pipelines that trigger syncs via webhook inspect the response and p
 
 | Rule Type | Detection | Notes |
 |-----------|-----------|-------|
-| Exact | Deterministic | Full cycle detection via graph analysis |
+| Exact | Deterministic | Follows the redirects of the path |
 | Prefix | Deterministic | Includes `preserve_path` self-loop detection |
 | Regex | Best-effort (samples) | Generates representative paths and traces them; reported as warnings |
 | Glob | Best-effort (samples) | Same sample-based approach as regex; reported as warnings |

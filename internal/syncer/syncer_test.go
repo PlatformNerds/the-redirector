@@ -61,6 +61,11 @@ func rules(lines ...string) *fakeSource {
 // build creates a syncer whose sources are the given fakes.
 func build(t *testing.T, cfg *Config, sources ...*fakeSource) *Syncer {
 	t.Helper()
+	for i := range cfg.Sources {
+		if cfg.Sources[i].Timeout == 0 {
+			cfg.Sources[i].Timeout = 5 * time.Second
+		}
+	}
 	s := newSyncer(cfg, metrics.NewSyncerMetrics())
 	for _, source := range sources {
 		s.sources = append(s.sources, source)
@@ -407,7 +412,7 @@ func TestWebhook(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			syncs := 0
-			h := &webhookHandler{secret: []byte(tt.secret), sync: func(context.Context) error { syncs++; return nil }}
+			h := &webhookHandler{secret: []byte(tt.secret), sync: func(context.Context) error { syncs++; return nil }, health: func() string { return "healthy" }}
 			req := httptest.NewRequest(tt.method, "/webhook", strings.NewReader(body))
 			for k, v := range tt.headers {
 				req.Header.Set(k, v)
@@ -423,7 +428,8 @@ func TestWebhook(t *testing.T) {
 
 func TestWebhook_BodyLimitAndSyncErrors(t *testing.T) {
 	var syncErr error
-	h := &webhookHandler{secret: []byte(testSecret), sync: func(context.Context) error { return syncErr }}
+	health := "degraded"
+	h := &webhookHandler{secret: []byte(testSecret), sync: func(context.Context) error { return syncErr }, health: func() string { return health }}
 	post := func(body io.Reader, sig string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/webhook", body)
 		req.Header.Set("X-Hub-Signature-256", sig)
@@ -433,6 +439,10 @@ func TestWebhook_BodyLimitAndSyncErrors(t *testing.T) {
 	}
 	if rec := post(bytes.NewReader(make([]byte, maxWebhookBody+1)), "sha256=00"); rec.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("large body: %d", rec.Code)
+	}
+
+	if rec := post(strings.NewReader("x"), sign(testSecret, "x")); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"degraded"`) {
+		t.Errorf("failed source: %d %s", rec.Code, rec.Body)
 	}
 
 	syncErr = errors.New("internal detail")

@@ -245,7 +245,7 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				changed, err := s.HasChanged(ctx)
+				changed, err := bounded(ctx, s.HasChanged)
 				if err != nil {
 					log.Error().Err(err).Msg("Error checking S3 for changes")
 					continue
@@ -255,7 +255,7 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 					continue
 				}
 
-				cfg, err := s.Fetch(ctx)
+				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
 					log.Error().Err(err).Msg("Error fetching config from S3")
 					continue

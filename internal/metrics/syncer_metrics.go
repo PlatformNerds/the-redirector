@@ -3,6 +3,9 @@
 package metrics
 
 import (
+	"context"
+	"errors"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -19,6 +22,10 @@ type SyncerMetrics struct {
 	// Source fetch metrics
 	FetchTotal    *prometheus.CounterVec
 	FetchDuration *prometheus.HistogramVec
+
+	// Whether the rules of a source could be used
+	SourceUp          *prometheus.GaugeVec
+	SourceLastSuccess *prometheus.GaugeVec
 
 	// Target push metrics
 	PushTotal    *prometheus.CounterVec
@@ -80,7 +87,25 @@ func NewSyncerMetrics() *SyncerMetrics {
 				Name:      "fetch_total",
 				Help:      "Total number of source fetch operations",
 			},
-			[]string{"source", "status"},
+			[]string{"source", "status"}, // success, failure, timeout
+		),
+
+		SourceUp: promauto.With(registry).NewGaugeVec(
+			prometheus.GaugeOpts{
+				Namespace: "redirector_sync",
+				Name:      "source_up",
+				Help:      "Whether the source delivered valid rules the last time (1=yes, 0=no)",
+			},
+			[]string{"source"},
+		),
+
+		SourceLastSuccess: promauto.With(registry).NewGaugeVec(
+			prometheus.GaugeOpts{
+				Namespace: "redirector_sync",
+				Name:      "source_last_success_timestamp_seconds",
+				Help:      "Unix timestamp of the last time the source delivered valid rules",
+			},
+			[]string{"source"},
 		),
 
 		FetchDuration: promauto.With(registry).NewHistogramVec(
@@ -156,13 +181,25 @@ func (m *SyncerMetrics) RecordSync(success bool, durationSeconds float64) {
 }
 
 // RecordFetch records a source fetch operation.
-func (m *SyncerMetrics) RecordFetch(source string, success bool, durationSeconds float64) {
+func (m *SyncerMetrics) RecordFetch(source string, err error, durationSeconds float64) {
 	status := "success"
-	if !success {
+	if errors.Is(err, context.DeadlineExceeded) {
+		status = "timeout"
+	} else if err != nil {
 		status = "failure"
 	}
 	m.FetchTotal.WithLabelValues(source, status).Inc()
 	m.FetchDuration.WithLabelValues(source).Observe(durationSeconds)
+}
+
+// RecordSource records whether a source delivered valid rules.
+func (m *SyncerMetrics) RecordSource(source string, up bool) {
+	if !up {
+		m.SourceUp.WithLabelValues(source).Set(0)
+		return
+	}
+	m.SourceUp.WithLabelValues(source).Set(1)
+	m.SourceLastSuccess.WithLabelValues(source).SetToCurrentTime()
 }
 
 // RecordPush records a config push to a target.

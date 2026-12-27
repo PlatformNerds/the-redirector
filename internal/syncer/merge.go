@@ -51,12 +51,18 @@ type MergeConflict struct {
 // LintError is returned when lint finds errors in the rules of a source, or
 // in the merged result.
 type LintError struct {
-	Source string
-	Result *lint.Result
+	Source  string   // "merged" if every source is fine on its own
+	Sources []string // whose rules are involved
+	Result  *lint.Result
 }
 
 func (e *LintError) Error() string {
-	return fmt.Sprintf("lint errors found in config from source %s (%d errors)", e.Source, len(e.Result.Errors()))
+	errs := e.Result.Errors()
+	from := "source " + e.Source
+	if e.Source == "merged" {
+		from = "the merged rules of " + strings.Join(e.Sources, ", ")
+	}
+	return fmt.Sprintf("%d lint errors in %s, first: %s", len(errs), from, errs[0].Message)
 }
 
 // fetchAndMerge fetches the sources and combines them. It returns rules only
@@ -95,12 +101,36 @@ func (s *Syncer) fetchAndMerge(ctx context.Context) (*config.Config, error) {
 		return nil, fmt.Errorf("merged rules: %w", err)
 	}
 	if err := s.lint("merged", merged); err != nil {
+		var lintErr *LintError
+		if errors.As(err, &lintErr) {
+			lintErr.Sources = report.sourcesOf(lintErr.Result.Errors())
+		}
 		return nil, err
 	}
 	report.TotalRules = len(merged.Rules)
 	log.Info().Int("rules", len(merged.Rules)).Int("conflicts", len(report.Conflicts)).
 		Int("warnings", len(report.Warnings)).Msg("Rules merged")
 	return merged, nil
+}
+
+// sourcesOf returns the names of the sources whose rules the issues mention.
+func (r *MergeReport) sourcesOf(issues []lint.Issue) []string {
+	owner := map[string]string{}
+	for _, source := range r.Sources {
+		for _, id := range source.RuleIDs {
+			owner[id] = source.Name
+		}
+	}
+	var names []string
+	for _, issue := range issues {
+		for _, id := range append([]string{issue.RuleID}, issue.RuleIDs...) {
+			if name := owner[id]; name != "" && !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (s *Syncer) lint(name string, cfg *config.Config) error {
@@ -117,19 +147,54 @@ func (s *Syncer) lint(name string, cfg *config.Config) error {
 	if s.metrics != nil {
 		s.metrics.RecordLintError(name)
 	}
-	return &LintError{Source: name, Result: result}
+	return &LintError{Source: name, Sources: []string{name}, Result: result}
 }
 
+// fetch fetches a source within its timeout, even if the source ignores that.
 func (s *Syncer) fetch(ctx context.Context, i int) (*config.Config, error) {
+	type result struct {
+		cfg *config.Config
+		err error
+	}
+	src := s.sourceConfigs[i]
 	start := time.Now()
-	cfg, err := s.sources[i].Fetch(ctx)
-	if err == nil && cfg == nil {
-		err = errors.New("source returned nil config without error")
+	ctx, cancel := context.WithTimeout(ctx, src.Timeout)
+	defer cancel()
+
+	done := make(chan result, 1)
+	started := false
+	select {
+	case s.fetching[i] <- struct{}{}:
+		started = true
+		go func() {
+			defer func() { <-s.fetching[i] }()
+			cfg, err := s.sources[i].Fetch(ctx)
+			done <- result{cfg, err}
+		}()
+	case <-ctx.Done():
+	}
+
+	var r result
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		r.err = ctx.Err()
+	}
+	if r.err == nil && r.cfg == nil {
+		r.err = errors.New("source returned nil config without error")
+	}
+	if r.err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if !started {
+			r.err = fmt.Errorf("an earlier request is still hanging: %w", ctx.Err())
+		} else if !errors.Is(r.err, context.DeadlineExceeded) {
+			r.err = errors.Join(ctx.Err(), r.err) // some clients report other errors
+		}
+		r.err = fmt.Errorf("no answer within %s: %w", src.Timeout, r.err)
 	}
 	if s.metrics != nil {
-		s.metrics.RecordFetch(s.sourceConfigs[i].Name, err == nil, time.Since(start).Seconds())
+		s.metrics.RecordFetch(src.Name, r.err, time.Since(start).Seconds())
 	}
-	return cfg, err
+	return r.cfg, r.err
 }
 
 func (s *Syncer) contribution(i int) SourceContribution {
@@ -137,8 +202,8 @@ func (s *Syncer) contribution(i int) SourceContribution {
 	return SourceContribution{Name: c.Name, Type: c.Type, Prefix: c.Prefix, FetchedAt: time.Now()}
 }
 
-// fetchAll fetches every source. One that fails is represented by its last
-// good version.
+// fetchAll fetches every source. One that fails, or whose rules have lint
+// errors, is represented by its last good version.
 func (s *Syncer) fetchAll(ctx context.Context, report *MergeReport) ([]*config.Config, error) {
 	type result struct {
 		cfg *config.Config
@@ -159,9 +224,13 @@ func (s *Syncer) fetchAll(ctx context.Context, report *MergeReport) ([]*config.C
 		r := <-results[i]
 		contribution := s.contribution(i)
 		name := contribution.Name
+		if r.err == nil {
+			r.err = s.lint(name, r.cfg)
+		}
+		s.recordSource(i, r.err)
 		if r.err != nil {
 			contribution.Error = r.err.Error()
-			log.Error().Err(r.err).Str("source", name).Msg("Failed to fetch from source")
+			log.Error().Err(r.err).Str("source", name).Msg("Source failed")
 			if r.cfg = s.lastGood[i]; r.cfg == nil {
 				missing = append(missing, fmt.Errorf("source %q: %w", name, r.err))
 			} else {
@@ -170,18 +239,13 @@ func (s *Syncer) fetchAll(ctx context.Context, report *MergeReport) ([]*config.C
 		}
 		if r.cfg != nil {
 			contribution.RuleCount = len(r.cfg.Rules)
+			s.lastGood[i] = r.cfg
 		}
 		configs[i] = r.cfg
 		report.Sources = append(report.Sources, contribution)
 	}
 	if len(missing) > 0 {
 		return nil, errors.Join(missing...)
-	}
-	for i, cfg := range configs {
-		if err := s.lint(s.sourceConfigs[i].Name, cfg); err != nil {
-			return nil, err
-		}
-		s.lastGood[i] = cfg
 	}
 	return configs, nil
 }
@@ -197,6 +261,7 @@ func (s *Syncer) fetchFirst(ctx context.Context, report *MergeReport) ([]*config
 		if err == nil {
 			err = s.lint(contribution.Name, cfg)
 		}
+		s.recordSource(i, err)
 		if err != nil {
 			contribution.Error = err.Error()
 			report.Sources = append(report.Sources, contribution)

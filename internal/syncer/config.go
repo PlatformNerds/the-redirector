@@ -76,6 +76,9 @@ type SourceConfig struct {
 	// Empty means all.
 	AllowedPaths []string `yaml:"allowed_paths"`
 
+	// Timeout limits each attempt to fetch the source. Default: 30s.
+	Timeout time.Duration `yaml:"timeout"`
+
 	// Config holds the settings of the source type.
 	Config map[string]interface{} `yaml:"config"`
 }
@@ -234,6 +237,12 @@ func (c *Config) prepareSources() error {
 		names[src.Name] = true
 		if c.Merge.RequirePrefix && src.Prefix == "" {
 			return fmt.Errorf("source %q requires a prefix (merge.require_prefix is true)", src.Name)
+		}
+		if src.Timeout == 0 {
+			src.Timeout = 30 * time.Second
+		}
+		if src.Timeout < 0 {
+			return fmt.Errorf("source %q: timeout must be positive", src.Name)
 		}
 		for _, p := range src.AllowedPaths {
 			if !strings.HasPrefix(p, "/") {

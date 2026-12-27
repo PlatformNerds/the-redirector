@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -81,9 +82,9 @@ func TestRecordSync(t *testing.T) {
 func TestRecordFetch(t *testing.T) {
 	m := NewSyncerMetrics()
 
-	m.RecordFetch("github-primary", true, 0.5)
-	m.RecordFetch("github-primary", false, 1.0)
-	m.RecordFetch("s3-backup", true, 0.3)
+	m.RecordFetch("github-primary", nil, 0.5)
+	m.RecordFetch("github-primary", errors.New("x"), 1.0)
+	m.RecordFetch("s3-backup", nil, 0.3)
 
 	expected := `
 		# HELP redirector_sync_fetch_total Total number of source fetch operations

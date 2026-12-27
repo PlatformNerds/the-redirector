@@ -28,12 +28,16 @@ type Syncer struct {
 	client        *http.Client
 	metrics       *metrics.SyncerMetrics // may be nil
 	busy          chan struct{}          // held while a sync runs
+	fetching      []chan struct{}        // one per source, held while it is fetched
 
 	// Only used by the running sync
 	lastGood map[int]*config.Config
 
 	mu           sync.RWMutex
 	lastReport   *MergeReport
+	sourceState  []sourceState // same order as sources
+	syncStarted  time.Time     // zero while no sync runs
+	lastSyncErr  error
 	targetErrors map[string]error // nil for a target that accepted the rules
 	syncCount    int64
 	syncErrors   int64
@@ -63,7 +67,13 @@ func New(cfg *Config, m *metrics.SyncerMetrics) (*Syncer, error) {
 }
 
 func newSyncer(cfg *Config, m *metrics.SyncerMetrics) *Syncer {
+	fetching := make([]chan struct{}, len(cfg.Sources))
+	for i := range fetching {
+		fetching[i] = make(chan struct{}, 1)
+	}
 	return &Syncer{
+		fetching:      fetching,
+		sourceState:   make([]sourceState, len(cfg.Sources)),
 		cfg:           cfg,
 		sourceConfigs: cfg.Sources,
 		metrics:       m,
@@ -158,8 +168,12 @@ func (s *Syncer) Sync(ctx context.Context) error {
 	}
 
 	start := time.Now()
+	s.mu.Lock()
+	s.syncStarted = start
+	s.mu.Unlock()
 	err := s.sync(ctx)
 	s.mu.Lock()
+	s.syncStarted, s.lastSyncErr = time.Time{}, err
 	s.syncCount++
 	s.lastSyncTime = time.Now()
 	if err != nil {
@@ -242,12 +256,22 @@ type Status struct {
 	LastMergeReport *MergeReport   `json:"last_merge_report,omitempty"`
 }
 
-// SourceStatus describes a source.
+// SourceStatus describes a source. Error is why it could not be used the last
+// time, in which case the rules of LastSuccess are still in use.
 type SourceStatus struct {
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Prefix   string `json:"prefix"`
-	Priority int    `json:"priority"`
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Prefix      string    `json:"prefix"`
+	Priority    int       `json:"priority"`
+	Healthy     bool      `json:"healthy"`
+	Error       string    `json:"error,omitempty"`
+	LastSuccess time.Time `json:"last_success,omitzero"`
+}
+
+// sourceState is the outcome of the latest attempts to use a source.
+type sourceState struct {
+	err         error
+	lastSuccess time.Time
 }
 
 // TargetStatus describes a target. It is healthy if it accepted the rules of
@@ -279,10 +303,61 @@ func (s *Syncer) GetStatus() Status {
 		}
 		status.Targets = append(status.Targets, target)
 	}
-	for _, src := range s.sourceConfigs {
-		status.Sources = append(status.Sources, SourceStatus{src.Name, src.Type, src.Prefix, src.Priority})
+	for i, src := range s.sourceConfigs {
+		state := s.sourceState[i]
+		source := SourceStatus{
+			Name: src.Name, Type: src.Type, Prefix: src.Prefix, Priority: src.Priority,
+			Healthy: state.err == nil && !state.lastSuccess.IsZero(), LastSuccess: state.lastSuccess,
+		}
+		if state.err != nil {
+			source.Error = state.err.Error()
+		}
+		status.Sources = append(status.Sources, source)
 	}
 	return status
+}
+
+// recordSource notes whether a source delivered usable rules.
+func (s *Syncer) recordSource(i int, err error) {
+	s.mu.Lock()
+	s.sourceState[i].err = err
+	if err == nil {
+		s.sourceState[i].lastSuccess = time.Now()
+	}
+	s.mu.Unlock()
+	if s.metrics != nil {
+		s.metrics.RecordSource(s.sourceConfigs[i].Name, err == nil)
+	}
+}
+
+// Health is "healthy"; "degraded" if the last sync failed or a source could
+// not be used; or "stalled" if a sync takes longer than all of its timeouts.
+func (s *Syncer) Health() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.syncStarted.IsZero() && time.Since(s.syncStarted) > s.maxSyncDuration() {
+		return "stalled"
+	}
+	if s.lastSyncErr != nil {
+		return "degraded"
+	}
+	for _, state := range s.sourceState {
+		if state.err != nil {
+			return "degraded"
+		}
+	}
+	return "healthy"
+}
+
+func (s *Syncer) maxSyncDuration() time.Duration {
+	var fetch, push time.Duration
+	for _, src := range s.sourceConfigs {
+		fetch += src.Timeout // one after the other in failover mode
+	}
+	for _, t := range s.cfg.Targets {
+		push = max(push, time.Duration(s.cfg.Retry.Attempts+1)*(t.Timeout+time.Minute)) // the longest retry delay
+	}
+	return fetch + push + time.Minute
 }
 
 func (s *Syncer) lastMergeReport() *MergeReport {

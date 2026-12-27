@@ -215,7 +215,7 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 			case <-s.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := s.hasChanged(ctx)
+				changed, err := bounded(ctx, s.hasChanged)
 				if err != nil {
 					log.Error().Err(err).Msg("Error checking Secrets Manager for changes")
 					continue
@@ -231,7 +231,7 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 				s.cacheExpiry = time.Time{}
 				s.mu.Unlock()
 
-				cfg, err := s.Fetch(ctx)
+				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
 					log.Error().Err(err).Msg("Error fetching config from Secrets Manager")
 					continue

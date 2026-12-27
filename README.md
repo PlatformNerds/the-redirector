@@ -197,7 +197,7 @@ port, `redirector-sync` on its monitoring address (`127.0.0.1:8083`). For exampl
 
 ```promql
 # No successful sync for a while
-redirector_sync_last_sync_success == 0
+redirector_sync_last_sync_success == 0 or redirector_sync_source_up == 0
 
 # Share of errors
 sum(rate(redirector_requests_total{status="5xx"}[5m])) / sum(rate(redirector_requests_total[5m]))

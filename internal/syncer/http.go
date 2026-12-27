@@ -37,8 +37,8 @@ func (s *Syncer) listen() (*listeners, error) {
 	l := &listeners{failed: make(chan error, 2)}
 	if s.cfg.Webhook.Enabled {
 		mux := http.NewServeMux()
-		mux.Handle("/webhook", &webhookHandler{secret: []byte(s.cfg.Webhook.Secret), sync: s.Sync})
-		mux.HandleFunc("GET /health", health)
+		mux.Handle("/webhook", &webhookHandler{secret: []byte(s.cfg.Webhook.Secret), sync: s.Sync, health: s.Health})
+		mux.HandleFunc("GET /health", s.handleHealth)
 		if err := l.start("webhook", fmt.Sprintf(":%d", s.cfg.Webhook.Port), mux); err != nil {
 			return nil, err
 		}
@@ -92,7 +92,7 @@ func (s *Syncer) monitoringHandler() http.Handler {
 		protected.Handle("GET /metrics", promhttp.HandlerFor(s.metrics.Gatherer, promhttp.HandlerOpts{EnableOpenMetrics: true}))
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", health)
+	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.Handle("/", requireToken(s.cfg.Monitoring.Token, protected))
 	return mux
 }
@@ -112,8 +112,14 @@ func requireToken(token string, next http.Handler) http.Handler {
 	})
 }
 
-func health(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "healthy"})
+// handleHealth needs no credentials, so it does not say what is wrong. A
+// restart does not help against a failing source, so only a stall is an error.
+func (s *Syncer) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	health, status := s.Health(), http.StatusOK
+	if health == "stalled" {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(w, status, map[string]string{"status": health})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -133,6 +139,7 @@ func equal(a, b string) bool {
 type webhookHandler struct {
 	secret []byte
 	sync   func(context.Context) error
+	health func() string
 }
 
 func (h *webhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -165,12 +172,18 @@ func (h *webhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	err := h.sync(ctx)
 	var lintErr *LintError
 	switch {
+	case err == nil && h.health() != "healthy":
+		// Whoever pushed a broken file should not read "ok".
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "degraded", "message": "a source failed and its last good version is in use, see /status",
+		})
 	case err == nil:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	case errors.As(err, &lintErr):
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"status":  "lint_failed",
 			"source":  lintErr.Source,
+			"sources": lintErr.Sources,
 			"message": lintErr.Error(),
 			"issues":  lintErr.Result.Issues,
 		})

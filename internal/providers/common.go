@@ -179,6 +179,16 @@ func (c *configCache) fetch(client *http.Client, req *http.Request) (*config.Con
 	return cfg, nil
 }
 
+// bounded limits a call made while watching. Without a limit, an endpoint that
+// never answers would silently end the detection of changes.
+func bounded[T any](ctx context.Context, call func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, watchTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+var watchTimeout = DefaultSourceOptions().Timeout
+
 // pollForChanges fetches periodically and emits a config whenever the source
 // returned a new one.
 func pollForChanges(ctx context.Context, name string, interval time.Duration, fetch func(context.Context) (*config.Config, error)) <-chan *config.Config {
@@ -194,7 +204,7 @@ func pollForChanges(ctx context.Context, name string, interval time.Duration, fe
 				return
 			case <-ticker.C:
 			}
-			cfg, err := fetch(ctx)
+			cfg, err := bounded(ctx, fetch)
 			if err != nil {
 				log.Warn().Err(err).Str("source", name).Msg("Polling failed")
 				continue

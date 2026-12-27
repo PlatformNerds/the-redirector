@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 const testSHA = "0123456789abcdef0123456789abcdef01234567"
@@ -273,5 +275,32 @@ func TestWatch_EmitsOnlyChanges(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("got %d updates for one version", count)
+	}
+}
+
+// A request that is never answered must not end the detection of changes.
+func TestWatch_SurvivesHangingRequest(t *testing.T) {
+	old := watchTimeout
+	watchTimeout = 50 * time.Millisecond
+	defer func() { watchTimeout = old }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	calls := 0
+	want := &config.Config{}
+	updates := pollForChanges(ctx, "test", time.Millisecond, func(ctx context.Context) (*config.Config, error) {
+		if calls++; calls == 1 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return want, nil
+	})
+	select {
+	case got := <-updates:
+		if got != want {
+			t.Errorf("got %v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for the first request")
 	}
 }

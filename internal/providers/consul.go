@@ -226,7 +226,10 @@ func (c *ConsulSource) Watch(ctx context.Context) (<-chan *config.Config, error)
 				WaitTime:   c.cfg.WaitTime,
 			}
 
-			pair, meta, err := kv.Get(c.cfg.Key, opts.WithContext(ctx))
+			// Consul answers after WaitTime plus up to 1/16.
+			waitCtx, cancel := context.WithTimeout(ctx, c.cfg.WaitTime+c.cfg.WaitTime/16+watchTimeout)
+			pair, meta, err := kv.Get(c.cfg.Key, opts.WithContext(waitCtx))
+			cancel()
 			if err != nil {
 				if ctx.Err() != nil {
 					return // Context canceled

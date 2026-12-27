@@ -416,7 +416,7 @@ groups:
   - name: redirector-sync
     rules:
       - alert: ConfigSyncFailed
-        expr: redirector_sync_last_sync_success == 0
+        expr: redirector_sync_last_sync_success == 0 or redirector_sync_source_up == 0
         for: 10m
         labels:
           severity: warning

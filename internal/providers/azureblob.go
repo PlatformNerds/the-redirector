@@ -223,7 +223,7 @@ func (a *AzureBlobSource) Watch(ctx context.Context) (<-chan *config.Config, err
 			case <-a.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := a.hasChanged(ctx)
+				changed, err := bounded(ctx, a.hasChanged)
 				if err != nil {
 					log.Error().Err(err).Msg("Error checking Azure Blob for changes")
 					continue
@@ -233,7 +233,7 @@ func (a *AzureBlobSource) Watch(ctx context.Context) (<-chan *config.Config, err
 					continue
 				}
 
-				cfg, err := a.Fetch(ctx)
+				cfg, err := bounded(ctx, a.Fetch)
 				if err != nil {
 					log.Error().Err(err).Msg("Error fetching config from Azure Blob")
 					continue

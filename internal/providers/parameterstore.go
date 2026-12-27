@@ -304,7 +304,7 @@ func (p *ParameterStoreSource) Watch(ctx context.Context) (<-chan *config.Config
 			case <-p.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := p.hasChanged(ctx)
+				changed, err := bounded(ctx, p.hasChanged)
 				if err != nil {
 					log.Error().Err(err).Msg("Error checking Parameter Store for changes")
 					continue
@@ -314,7 +314,7 @@ func (p *ParameterStoreSource) Watch(ctx context.Context) (<-chan *config.Config
 					continue
 				}
 
-				cfg, err := p.Fetch(ctx)
+				cfg, err := bounded(ctx, p.Fetch)
 				if err != nil {
 					log.Error().Err(err).Msg("Error fetching config from Parameter Store")
 					continue
