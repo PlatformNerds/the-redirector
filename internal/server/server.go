@@ -411,3 +411,6 @@ func (s *Server) spanFor(method, path, host string) trace.Span {
 	_, span := s.tracingProvider.StartRequestSpan(context.Background(), method, path, host)
 	return span
 }
+
+// Config returns the configuration in effect. It must not be modified.
+func (s *Server) Config() *config.Config { return s.state.Load().cfg }

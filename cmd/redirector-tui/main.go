@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
@@ -192,11 +194,12 @@ func defaultKeyMap() KeyMap {
 
 // Model is the bubbletea model
 type Model struct {
-	baseURL      string
-	syncerURL    string
+	api          endpoint
+	syncer       endpoint
 	requests     []RequestRecord
 	summary      Summary
 	syncerStatus *SyncerStatus
+	syncerErr    error
 	table        table.Model
 	keys         KeyMap
 	help         help.Model
@@ -220,10 +223,11 @@ type dataMsg struct {
 }
 type syncerDataMsg struct {
 	status *SyncerStatus
+	err    error
 }
 type errMsg error
 
-func initialModel(baseURL, syncerURL string) Model {
+func initialModel(api, syncer endpoint) Model {
 	columns := []table.Column{
 		{Title: "Time", Width: 12},
 		{Title: "Status", Width: 6},
@@ -252,8 +256,8 @@ func initialModel(baseURL, syncerURL string) Model {
 	t.SetStyles(s)
 
 	return Model{
-		baseURL:   baseURL,
-		syncerURL: syncerURL,
+		api:       api,
+		syncer:    syncer,
 		table:     t,
 		keys:      defaultKeyMap(),
 		help:      help.New(),
@@ -266,11 +270,11 @@ func initialModel(baseURL, syncerURL string) Model {
 
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
-		fetchData(m.baseURL),
+		fetchData(m.api),
 		tickCmd(),
 	}
-	if m.syncerURL != "" {
-		cmds = append(cmds, fetchSyncerData(m.syncerURL))
+	if m.syncer.url != "" {
+		cmds = append(cmds, fetchSyncerData(m.syncer))
 	}
 	return tea.Batch(cmds...)
 }
@@ -281,72 +285,101 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-func fetchData(baseURL string) tea.Cmd {
+// endpoint is an API the TUI reads from.
+type endpoint struct {
+	url    string
+	header string // carries the credential
+	value  string
+}
+
+// get decodes the JSON at path into out. All text comes from visitors or from
+// other teams' rules, so it is cleaned before it can reach the terminal.
+func (e endpoint) get(path string, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(e.url, "/")+path, nil)
+	if err != nil {
+		return err
+	}
+	if e.value != "" {
+		req.Header.Set(e.header, e.value)
+	}
+	client := &http.Client{
+		// A redirect would take the credential somewhere else.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%s: HTTP %d, check the API key or token", path, resp.StatusCode)
+	default:
+		return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
+	}
+
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 32<<20))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	data, err := json.Marshal(cleanJSON(v))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
+}
+
+func cleanJSON(v any) any {
+	switch v := v.(type) {
+	case string:
+		return clean(v)
+	case []any:
+		for i := range v {
+			v[i] = cleanJSON(v[i])
+		}
+	case map[string]any:
+		for k := range v {
+			v[k] = cleanJSON(v[k])
+		}
+	}
+	return v
+}
+
+// clean replaces everything that is not a visible character. That covers
+// terminal escape sequences and characters that reorder text.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '\uFFFD'
+	}, s)
+}
+
+func fetchData(api endpoint) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		client := &http.Client{}
-
-		// Fetch summary
-		summaryReq, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/stats", nil)
-		if err != nil {
+		var data dataMsg
+		if err := api.get("/stats", &data.summary); err != nil {
 			return errMsg(err)
 		}
-		summaryResp, err := client.Do(summaryReq)
-		if err != nil {
+		if err := api.get("/stats/live?limit=100", &data.requests); err != nil {
 			return errMsg(err)
 		}
-		defer summaryResp.Body.Close()
-
-		var summary Summary
-		if decodeErr := json.NewDecoder(summaryResp.Body).Decode(&summary); decodeErr != nil {
-			return errMsg(decodeErr)
-		}
-
-		// Fetch recent requests
-		requestsReq, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/stats/live?limit=100", nil)
-		if err != nil {
-			return errMsg(err)
-		}
-		requestsResp, err := client.Do(requestsReq)
-		if err != nil {
-			return errMsg(err)
-		}
-		defer requestsResp.Body.Close()
-
-		var requests []RequestRecord
-		if err := json.NewDecoder(requestsResp.Body).Decode(&requests); err != nil {
-			return errMsg(err)
-		}
-
-		return dataMsg{requests: requests, summary: summary}
+		return data
 	}
 }
 
-func fetchSyncerData(syncerURL string) tea.Cmd {
+func fetchSyncerData(syncer endpoint) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		client := &http.Client{}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", syncerURL+"/status", nil)
-		if err != nil {
-			return syncerDataMsg{status: nil}
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			// Syncer might not be running - not an error
-			return syncerDataMsg{status: nil}
-		}
-		defer resp.Body.Close()
-
 		var status SyncerStatus
-		if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-			return syncerDataMsg{status: nil}
+		if err := syncer.get("/status", &status); err != nil {
+			return syncerDataMsg{err: err}
 		}
-
 		return syncerDataMsg{status: &status}
 	}
 }
@@ -365,9 +398,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		if !m.paused {
-			cmds = append(cmds, fetchData(m.baseURL))
-			if m.syncerURL != "" {
-				cmds = append(cmds, fetchSyncerData(m.syncerURL))
+			cmds = append(cmds, fetchData(m.api))
+			if m.syncer.url != "" {
+				cmds = append(cmds, fetchSyncerData(m.syncer))
 			}
 		}
 		cmds = append(cmds, tickCmd())
@@ -380,7 +413,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.updateTable()
 
 	case syncerDataMsg:
-		m.syncerStatus = msg.status
+		m.syncerStatus, m.syncerErr = msg.status, msg.err
 
 	case errMsg:
 		m.err = msg
@@ -391,12 +424,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter", "esc":
 				m.filterMode = false
 			case "backspace":
-				if len(m.filter) > 0 {
-					m.filter = m.filter[:len(m.filter)-1]
+				if runes := []rune(m.filter); len(runes) > 0 {
+					m.filter = string(runes[:len(runes)-1])
 				}
 			default:
-				if len(msg.String()) == 1 {
-					m.filter += msg.String()
+				if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
+					m.filter += clean(string(msg.Runes))
 				}
 			}
 			m.updateTable()
@@ -407,9 +440,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Quit):
 			return m, tea.Quit
 		case key.Matches(msg, m.keys.Refresh):
-			refreshCmds := []tea.Cmd{fetchData(m.baseURL)}
-			if m.syncerURL != "" {
-				refreshCmds = append(refreshCmds, fetchSyncerData(m.syncerURL))
+			refreshCmds := []tea.Cmd{fetchData(m.api)}
+			if m.syncer.url != "" {
+				refreshCmds = append(refreshCmds, fetchSyncerData(m.syncer))
 			}
 			return m, tea.Batch(refreshCmds...)
 		case key.Matches(msg, m.keys.TogglePause):
@@ -469,7 +502,10 @@ func (m *Model) updateTable() {
 	}
 
 	// Sort requests
-	sort.Slice(filtered, func(i, j int) bool {
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if m.sortReverse {
+			i, j = j, i
+		}
 		var less bool
 		switch m.sortField {
 		case SortByTime:
@@ -482,9 +518,6 @@ func (m *Model) updateTable() {
 			less = filtered[i].Path < filtered[j].Path
 		case SortByRule:
 			less = filtered[i].RuleID < filtered[j].RuleID
-		}
-		if m.sortReverse {
-			return !less
 		}
 		return less
 	})
@@ -516,10 +549,11 @@ func formatLatency(us int64) string {
 }
 
 func truncate(s string, max int) string {
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max-3] + "..."
+	return string(runes[:max-3]) + "..."
 }
 
 func (m Model) View() string {
@@ -598,7 +632,11 @@ func (m Model) renderConfigView() string {
 	b.WriteString(headerStyle.Render("Multi-Team Configuration Status"))
 	b.WriteString("\n\n")
 
-	if m.syncerStatus == nil || m.syncerStatus.LastMergeReport == nil {
+	if m.syncerErr != nil {
+		errStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+		b.WriteString(errStyle.Render(fmt.Sprintf("  Cannot read the syncer status: %v", m.syncerErr)))
+		b.WriteString("\n")
+	} else if m.syncerStatus == nil || m.syncerStatus.LastMergeReport == nil {
 		noDataStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Italic(true)
 		b.WriteString(noDataStyle.Render("  No syncer data available. Connect with --syncer-url to view merge status."))
 		b.WriteString("\n\n")
@@ -792,11 +830,23 @@ func formatNumber(n int64) string {
 
 func main() {
 	baseURL := flag.String("url", "http://localhost:8081", "Management API base URL")
-	syncerURL := flag.String("syncer-url", "", "Config syncer status URL (for multi-team conflict view)")
+	syncerURL := flag.String("syncer-url", "", "Monitoring URL of redirector-sync, e.g. http://localhost:8083 (for the multi-team view)")
+	apiKey := flag.String("api-key", "", "API key; prefer $REDIRECTOR_API_KEY")
+	syncerToken := flag.String("syncer-token", "", "Monitoring token of the syncer; prefer $REDIRECTOR_SYNCER_TOKEN")
 	flag.Parse()
+	if *apiKey == "" {
+		*apiKey = os.Getenv("REDIRECTOR_API_KEY")
+	}
+	if *syncerToken == "" {
+		*syncerToken = os.Getenv("REDIRECTOR_SYNCER_TOKEN")
+	}
+	syncer := endpoint{url: *syncerURL, header: "Authorization"}
+	if *syncerToken != "" {
+		syncer.value = "Bearer " + *syncerToken
+	}
 
 	p := tea.NewProgram(
-		initialModel(*baseURL, *syncerURL),
+		initialModel(endpoint{url: *baseURL, header: "X-API-Key", value: *apiKey}, syncer),
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)

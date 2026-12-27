@@ -172,7 +172,7 @@ func readFile(path string) (*Config, []string, error) {
 		cfg.Rules = append(cfg.Rules, rules...)
 		included = append(included, filepath.Join(dir, inc))
 	}
-	cfg.RulesInclude, cfg.ExpandEnv = nil, nil
+	cfg.ExpandEnv = nil
 	return &cfg, included, nil
 }
 

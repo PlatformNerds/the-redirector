@@ -4,258 +4,132 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"sync/atomic"
+	"runtime"
 	"testing"
 	"time"
 )
 
-func TestNew(t *testing.T) {
-	reloadCalled := false
-	w, err := New(Config{
-		Paths:    []string{"."},
-		Debounce: 100 * time.Millisecond,
-		ReloadFunc: func(path string) error {
-			reloadCalled = true
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
+func write(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
 	}
-	defer w.Stop()
-
-	if w == nil {
-		t.Fatal("New returned nil")
-	}
-	if reloadCalled {
-		t.Error("ReloadFunc should not be called during New")
+	if err := os.WriteFile(path, []byte(time.Now().String()), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestWatcher_StartStop(t *testing.T) {
-	w, err := New(Config{
-		Paths:      []string{"."},
-		Debounce:   100 * time.Millisecond,
-		ReloadFunc: func(path string) error { return nil },
-	})
+func start(t *testing.T, path string, isDir bool, includes ...string) <-chan struct{} {
+	t.Helper()
+	reloads := make(chan struct{}, 10)
+	w, err := New(func() []string { return ConfigDirs(path, isDir, includes) }, 50*time.Millisecond,
+		func() error { reloads <- struct{}{}; return nil })
 	if err != nil {
-		t.Fatalf("New failed: %v", err)
+		t.Fatal(err)
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
-
-	if err := w.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-
-	cancel()
-	time.Sleep(50 * time.Millisecond) // Allow goroutine to stop
-
-	if err := w.Stop(); err != nil {
-		t.Errorf("Stop failed: %v", err)
-	}
+	done := make(chan struct{})
+	go func() { w.Run(ctx); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return reloads
 }
 
-func TestWatcher_FileChange(t *testing.T) {
-	// Create temp directory
-	tmpDir, err := os.MkdirTemp("", "watcher-test")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
+// expect waits for exactly want reloads.
+func expect(t *testing.T, what string, reloads <-chan struct{}, want int) {
+	t.Helper()
+	timeout := 400 * time.Millisecond
+	if want > 0 {
+		timeout = 5 * time.Second
 	}
-	defer os.RemoveAll(tmpDir)
-
-	// Create initial config file
-	configFile := filepath.Join(tmpDir, "config.yaml")
-	if writeErr := os.WriteFile(configFile, []byte("version: 1"), 0644); writeErr != nil {
-		t.Fatalf("Failed to write config: %v", writeErr)
-	}
-
-	var reloadCount int32
-	var lastPath atomic.Value
-
-	w, err := New(Config{
-		Paths:    []string{tmpDir},
-		Debounce: 50 * time.Millisecond,
-		ReloadFunc: func(path string) error {
-			atomic.AddInt32(&reloadCount, 1)
-			lastPath.Store(path)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := w.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer w.Stop()
-
-	// Give watcher time to start
-	time.Sleep(100 * time.Millisecond)
-
-	// Modify the config file
-	if err := os.WriteFile(configFile, []byte("version: 2"), 0644); err != nil {
-		t.Fatalf("Failed to modify config: %v", err)
-	}
-
-	// Wait for debounce and reload
-	time.Sleep(200 * time.Millisecond)
-
-	if atomic.LoadInt32(&reloadCount) == 0 {
-		t.Error("ReloadFunc was not called after file change")
-	}
-	if got := lastPath.Load(); got != tmpDir {
-		t.Errorf("Expected path %s, got %v", tmpDir, got)
-	}
-}
-
-func TestWatcher_Debounce(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "watcher-debounce-test")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	configFile := filepath.Join(tmpDir, "config.yaml")
-	if writeErr := os.WriteFile(configFile, []byte("version: 1"), 0644); writeErr != nil {
-		t.Fatalf("Failed to write config: %v", writeErr)
-	}
-
-	var reloadCount int32
-
-	w, err := New(Config{
-		Paths:    []string{tmpDir},
-		Debounce: 200 * time.Millisecond,
-		ReloadFunc: func(path string) error {
-			atomic.AddInt32(&reloadCount, 1)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	if err := w.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer w.Stop()
-
-	time.Sleep(100 * time.Millisecond)
-
-	// Make multiple rapid changes
-	for i := 0; i < 5; i++ {
-		if err := os.WriteFile(configFile, []byte("version: "+string(rune('2'+i))), 0644); err != nil {
-			t.Fatalf("Failed to modify config: %v", err)
+	for got := 0; ; got++ {
+		select {
+		case <-reloads:
+			timeout = 400 * time.Millisecond
+		case <-time.After(timeout):
+			if got != want {
+				t.Errorf("%s: %d reloads, want %d", what, got, want)
+			}
+			return
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Wait for debounce
-	time.Sleep(400 * time.Millisecond)
-
-	// Should only reload once due to debouncing
-	count := atomic.LoadInt32(&reloadCount)
-	if count > 2 {
-		t.Errorf("Expected at most 2 reloads due to debouncing, got %d", count)
 	}
 }
 
-func TestWatcher_IgnoreNonYAML(t *testing.T) {
-	tmpDir, err := os.MkdirTemp("", "watcher-ignore-test")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
+func TestFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	include := filepath.Join(dir, "rules", "a.csv")
+	write(t, path)
+	write(t, include)
+	reloads := start(t, path, false, "rules/a.csv")
+
+	for range 5 {
+		write(t, path)
+		time.Sleep(5 * time.Millisecond)
 	}
-	defer os.RemoveAll(tmpDir)
+	expect(t, "burst of writes", reloads, 1)
 
-	// Create YAML file for initial watch
-	yamlFile := filepath.Join(tmpDir, "config.yaml")
-	if writeErr := os.WriteFile(yamlFile, []byte("version: 1"), 0644); writeErr != nil {
-		t.Fatalf("Failed to write yaml: %v", writeErr)
-	}
-
-	var reloadCount int32
-
-	w, err := New(Config{
-		Paths:    []string{tmpDir},
-		Debounce: 50 * time.Millisecond,
-		ReloadFunc: func(path string) error {
-			atomic.AddInt32(&reloadCount, 1)
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
+	// Editors write a new file and rename it. This must work repeatedly.
+	for range 2 {
+		tmp := filepath.Join(dir, "config.yaml.tmp")
+		write(t, tmp)
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, "replaced file", reloads, 1)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	write(t, include)
+	expect(t, "included file", reloads, 1)
 
-	if err := w.Start(ctx); err != nil {
-		t.Fatalf("Start failed: %v", err)
+	write(t, filepath.Join(dir, "notes.txt"))
+	write(t, filepath.Join(dir, ".config.yaml.swp"))
+	expect(t, "unrelated files", reloads, 0)
+}
+
+func TestKubernetesConfigMap(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("replaced symlinks are only reported by inotify")
 	}
-	defer w.Stop()
+	for _, isDir := range []bool{false, true} {
+		dir := t.TempDir()
+		link := func(target, name string) {
+			tmp := filepath.Join(dir, "..tmp")
+			if err := os.Symlink(target, tmp); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(t, filepath.Join(dir, "..v1", "config.yaml"))
+		link("..v1", "..data")
+		link("..data/config.yaml", "config.yaml")
 
-	time.Sleep(100 * time.Millisecond)
-
-	// Create non-YAML files
-	txtFile := filepath.Join(tmpDir, "notes.txt")
-	jsonFile := filepath.Join(tmpDir, "data.json")
-
-	if err := os.WriteFile(txtFile, []byte("hello"), 0644); err != nil {
-		t.Fatalf("Failed to write txt: %v", err)
-	}
-	if err := os.WriteFile(jsonFile, []byte("{}"), 0644); err != nil {
-		t.Fatalf("Failed to write json: %v", err)
-	}
-
-	time.Sleep(200 * time.Millisecond)
-
-	// Should not trigger reload for non-YAML files
-	if atomic.LoadInt32(&reloadCount) > 0 {
-		t.Error("ReloadFunc should not be called for non-YAML files")
+		path := filepath.Join(dir, "config.yaml")
+		if isDir {
+			path = dir
+		}
+		reloads := start(t, path, isDir)
+		for _, v := range []string{"..v2", "..v3"} {
+			write(t, filepath.Join(dir, v, "config.yaml"))
+			link(v, "..data")
+			expect(t, "ConfigMap update", reloads, 1)
+		}
 	}
 }
 
-func TestWatcher_AddRemovePath(t *testing.T) {
-	w, err := New(Config{
-		Paths:      []string{"."},
-		Debounce:   100 * time.Millisecond,
-		ReloadFunc: func(path string) error { return nil },
-	})
-	if err != nil {
-		t.Fatalf("New failed: %v", err)
-	}
-	defer w.Stop()
+func TestDirectory_NewSubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "a.yaml"))
+	reloads := start(t, dir, true)
 
-	// Create temp directory
-	tmpDir, err := os.MkdirTemp("", "watcher-addremove-test")
-	if err != nil {
-		t.Fatalf("Failed to create temp dir: %v", err)
+	sub := filepath.Join(dir, "team", "b.yaml")
+	write(t, sub)
+	expect(t, "new subdirectory", reloads, 1)
+	write(t, sub)
+	expect(t, "file in new subdirectory", reloads, 1)
+	if err := os.Remove(sub); err != nil {
+		t.Fatal(err)
 	}
-	defer os.RemoveAll(tmpDir)
-
-	// Add path
-	if err := w.AddPath(tmpDir); err != nil {
-		t.Errorf("AddPath failed: %v", err)
-	}
-
-	if len(w.paths) != 2 {
-		t.Errorf("Expected 2 paths, got %d", len(w.paths))
-	}
-
-	// Remove path
-	if err := w.RemovePath(tmpDir); err != nil {
-		t.Errorf("RemovePath failed: %v", err)
-	}
-
-	if len(w.paths) != 1 {
-		t.Errorf("Expected 1 path after remove, got %d", len(w.paths))
-	}
+	expect(t, "removed file", reloads, 1)
 }

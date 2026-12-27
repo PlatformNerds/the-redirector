@@ -27,15 +27,18 @@ type SyncerMetrics struct {
 	// Config metrics
 	RulesFetched prometheus.Gauge
 	LintErrors   *prometheus.CounterVec
+
+	// Gatherer reads the metrics back, for /metrics
+	Gatherer prometheus.Gatherer
 }
 
-// NewSyncerMetrics creates and registers syncer-specific Prometheus metrics.
-func NewSyncerMetrics(registry prometheus.Registerer) *SyncerMetrics {
-	if registry == nil {
-		registry = prometheus.DefaultRegisterer
-	}
+// NewSyncerMetrics creates the metrics in a registry of their own.
+func NewSyncerMetrics() *SyncerMetrics {
+	registry := prometheus.NewRegistry()
 
 	m := &SyncerMetrics{
+		Gatherer: registry,
+
 		SyncTotal: promauto.With(registry).NewCounterVec(
 			prometheus.CounterOpts{
 				Namespace: "redirector_sync",
