@@ -76,7 +76,7 @@ whoever writes the content could otherwise read the environment's secrets.
 
 | What fails | What happens |
 |------------|--------------|
-| A source | Its last good version is used; `redirector_sync_fetch_total` counts it |
+| A source, or its rules have lint errors | Its last good version is used, and `redirector_sync_source_up` is 0 |
 | redirector-sync | Redirectors keep the rules they have |
 | A push | Retried, and repeated at every `sync_interval` |
 | A redirector restarts | It starts with its local file and gets the rules again at the next sync |

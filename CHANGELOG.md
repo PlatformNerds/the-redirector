@@ -31,6 +31,11 @@ settings changed.
 - Credentials for HTTP, GitHub and GitLab sources are no longer sent to another host
   after a redirect.
 - `/status` and `/metrics` of `redirector-sync` were open to everybody.
+- Without authentication, the management API and the monitoring of `redirector-sync`
+  only answer requests for `localhost` or a loopback address. A web page could reach
+  them through DNS rebinding.
+- Errors of sources no longer contain credentials of URLs, such as signatures.
+- Control characters in rule IDs and paths are replaced in lint results and console logs.
 - All dependencies are updated. `govulncheck` reported 20 reachable vulnerabilities
   before, and none now.
 
@@ -39,10 +44,16 @@ settings changed.
 - `POST /api/v1/config` replaces the rules. `redirector-sync` uses it; before, its
   pushes were ignored but reported as successful.
 - Merging the rules of several teams, all source types, `mode: failover`, and writing
-  to a file in `redirector-sync`. These were documented, but not in the binary.
+  to a file in `redirector-sync`. These were documented, but not in the binary. No rule
+  can override one of a source with a higher `priority`, and a source that fails or has
+  lint errors does not hold up the others.
 - Short-form rules, CSV files and `rules_include`, which were documented as well.
 - `server`: `management_address`, `health_address`, `trusted_proxies`, `drain_delay`,
-  `enable_pprof`. `auth.public_metrics`. `expand_env`.
+  `enable_pprof`, `max_connections_per_ip`, `require_rules`. `auth.public_metrics`.
+  `expand_env`.
+- `timeout` for each source of `redirector-sync`. Its `/health`, `/status` and metrics
+  show which sources fail or hang.
+- `HEALTHCHECK_URL` for the image.
 - `/ready` answers 503 while shutting down, and requests are served until then.
 - `-api-key` for `redirector sync` and the TUI.
 - Helm chart published to `oci://ghcr.io/platformnerds/charts/the-redirector`, with a
@@ -68,6 +79,11 @@ settings changed.
 - `allow_ips` had no effect without other credentials, and probes needed credentials.
 - The linter reported loops between different hosts, ignored priorities, and warned
   about slow regular expressions, which Go does not have.
+- A directory given with `-config` that is a link, or contains links to directories, was
+  loaded without its rules.
+- `poll_interval` of HTTP sources had no effect.
+- Linting 20,000 rules took seconds, and now takes milliseconds.
+- Metrics of rules that were removed stayed until a restart.
 - The default Helm installation crashed, and its image tag did not exist.
 - The arm64 image contained amd64 binaries.
 
@@ -96,6 +112,10 @@ settings changed.
 | `/metrics` public | Needs `stats:read` if auth is enabled, or `auth.public_metrics: true` |
 | The most specific match type won | The highest `priority` wins. Check rules that have one, such as catch-all rules |
 | Several files with the same section in a directory | Error, unless they are the same |
+| Paths without a leading `/`, and `http://`, paths or `*` in `match.host`, never matched | Error |
+| `http:` destinations without a host, and `javascript:`, `data:` and `vbscript:` | Error |
+| Any `Host` for the management API without auth | `localhost` or a loopback address. Enable `auth` to use another name |
+| At most 1000 connections per address | The same, but no limit with `trusted_proxies`. See `max_connections_per_ip` |
 | Relative destinations became `http://<host>/...` | Sent as they are |
 | `rule_id` on `redirector_request_duration_seconds` | Removed. Use `redirector_rule_matches_total` |
 
