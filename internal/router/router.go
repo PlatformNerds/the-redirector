@@ -2,9 +2,7 @@ package router
 
 import (
 	"cmp"
-	"net"
 	"slices"
-	"strings"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
 )
@@ -36,7 +34,7 @@ func New(rules []config.Rule) (*Router, error) {
 
 	sorted := slices.Clone(rules)
 	for i := range sorted {
-		sorted[i].Match.Host = normalizeHost(sorted[i].Match.Host)
+		sorted[i].Match.Host = config.NormalizeHost(sorted[i].Match.Host)
 	}
 	slices.SortStableFunc(sorted, compareRules)
 
@@ -102,7 +100,7 @@ func (r *Router) IsAllowedHost(host string) bool {
 	if r.allowAnyHost {
 		return true
 	}
-	_, ok := r.allowedHosts[normalizeHost(host)]
+	_, ok := r.allowedHosts[config.NormalizeHost(host)]
 	return ok
 }
 
@@ -115,19 +113,10 @@ func (r *Router) AllowedHosts() []string {
 	return hosts
 }
 
-// normalizeHost lowercases a host and removes the port and trailing dot.
-// It handles plain hosts ("example.com:8080") and IPv6 ("[::1]:8080").
-func normalizeHost(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
-}
-
 // Match finds the winning rule for the given host and path.
 // Returns the matched rule and any capture groups from regex matching.
 func (r *Router) Match(host, path string) (*config.Rule, []string) {
-	host = normalizeHost(host)
+	host = config.NormalizeHost(host)
 
 	best := r.matchExact(host, path)
 	// Lists are sorted by priority and later match types lose ties, so a scan

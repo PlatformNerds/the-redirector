@@ -764,3 +764,64 @@ func TestMultiSourceResult_HasErrors(t *testing.T) {
 		t.Error("Expected HasErrors() to return false when there are no conflicts or errors")
 	}
 }
+
+// Loops are only loops if the destination comes back to the same host.
+func TestLinter_LoopsAreHostAware(t *testing.T) {
+	tests := []struct {
+		name, rules string
+		loop        string // severity, or "" for none
+	}{
+		{"domain move", `
+- {id: move, match: {host: old.example.com, type: prefix, path: /}, redirect: {to: https://new.example.com/, preserve_path: true}}
+- {id: promo, match: {host: new.example.com, path: /promo}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move below a path", `
+- {id: move, match: {host: a.example.com, type: prefix, path: /docs}, redirect: {to: https://b.example.com/docs, preserve_path: true}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move with regex", `
+- {id: move, match: {host: a.example.com, type: regex, pattern: '^/docs/(.*)$'}, redirect: {to: 'https://b.example.com/docs/$1'}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move with glob", `
+- {id: move, match: {host: a.example.com, type: glob, pattern: /docs/**}, redirect: {to: https://b.example.com/docs, preserve_path: true}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"regex pair on different hosts", `
+- {id: a, match: {host: a.example.com, type: regex, pattern: '^/x/(.*)$'}, redirect: {to: 'https://b.example.com/y/$1'}}
+- {id: b, match: {host: c.example.com, type: regex, pattern: '^/y/(.*)$'}, redirect: {to: 'https://a.example.com/x/$1'}}
+- {id: c, match: {host: b.example.com, path: /z}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"more specific rule takes the destination", `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: prefix, path: /}, redirect: {to: https://shop.example.com/, preserve_path: true}}`, ""},
+		{"same host", `
+- {id: a, match: {host: a.example.com, type: prefix, path: /docs}, redirect: {to: https://a.example.com/docs/new, preserve_path: true}}`, "error"},
+		{"same host, spelled differently", `
+- {id: a, match: {host: A.example.com., type: prefix, path: /docs}, redirect: {to: https://a.example.com:443/docs/new, preserve_path: true}}`, "error"},
+		{"rule for all hosts", `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, "error"},
+		{"two hosts pointing at each other", `
+- {id: a, match: {host: a.example.com, type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: prefix, path: /}, redirect: {to: https://a.example.com/, preserve_path: true}}`, "error"},
+		{"preserved path changes the target", `
+- {id: a, match: {type: prefix, path: /a}, redirect: {to: /b, preserve_path: true}}
+- {id: b, match: {type: prefix, path: /b}, redirect: {to: /a, preserve_path: true}}`, "error"},
+		{"regex on the same host", `
+- {id: a, match: {host: a.example.com, type: regex, pattern: '^/x/(.*)$'}, redirect: {to: 'https://a.example.com/x/y/$1'}}`, "warning"},
+		{"globs on two hosts", `
+- {id: a, match: {host: a.example.com, type: glob, pattern: /**}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: glob, pattern: /**}, redirect: {to: https://a.example.com/, preserve_path: true}}`, "warning"},
+	}
+	for _, tt := range tests {
+		cfg, err := config.ParseBytes([]byte("rules:" + tt.rules))
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		found := ""
+		for _, issue := range New(cfg).Lint().Issues {
+			if strings.Contains(issue.Message, "loop") || strings.Contains(strings.ToLower(issue.Message), "circular") {
+				found = string(issue.Severity)
+			}
+		}
+		if found != tt.loop {
+			t.Errorf("%s: loop reported as %q, want %q", tt.name, found, tt.loop)
+		}
+	}
+}
