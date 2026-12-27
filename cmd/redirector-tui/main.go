@@ -11,13 +11,14 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/table"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/PlatformNerds/the-redirector/internal/logging"
 )
 
 // ViewMode represents the current view
@@ -337,7 +338,7 @@ func (e endpoint) get(path string, out any) error {
 func cleanJSON(v any) any {
 	switch v := v.(type) {
 	case string:
-		return clean(v)
+		return logging.Clean(v)
 	case []any:
 		for i := range v {
 			v[i] = cleanJSON(v[i])
@@ -348,17 +349,6 @@ func cleanJSON(v any) any {
 		}
 	}
 	return v
-}
-
-// clean replaces everything that is not a visible character. That covers
-// terminal escape sequences and characters that reorder text.
-func clean(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsPrint(r) {
-			return r
-		}
-		return '\uFFFD'
-	}, s)
 }
 
 func fetchData(api endpoint) tea.Cmd {
@@ -429,7 +419,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			default:
 				if msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace {
-					m.filter += clean(string(msg.Runes))
+					m.filter += logging.Clean(string(msg.Runes))
 				}
 			}
 			m.updateTable()

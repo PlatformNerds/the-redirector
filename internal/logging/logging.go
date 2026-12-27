@@ -28,7 +28,7 @@ func Setup(cfg config.LoggingConfig) (closeFile func() error, err error) {
 	switch cfg.Format {
 	case "", "json":
 	case "console":
-		out = zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05"}
+		out = console(os.Stderr)
 	default:
 		return nil, fmt.Errorf("log format must be json or console, got %q", cfg.Format)
 	}
@@ -54,6 +54,17 @@ func Setup(cfg config.LoggingConfig) (closeFile func() error, err error) {
 	zerolog.TimeFieldFormat = time.RFC3339Nano
 	log.Logger = zerolog.New(out).With().Timestamp().Logger()
 	return closeFile, nil
+}
+
+// console formats for people. Fields are quoted by the writer if they contain
+// special characters, but messages are not.
+func console(out io.Writer) io.Writer {
+	return zerolog.ConsoleWriter{Out: out, TimeFormat: "15:04:05", FormatMessage: func(msg any) string {
+		if msg == nil {
+			return ""
+		}
+		return Clean(fmt.Sprint(msg))
+	}}
 }
 
 func orDefault(value, def int) int {

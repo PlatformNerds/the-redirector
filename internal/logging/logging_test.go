@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,5 +43,22 @@ func TestSetup(t *testing.T) {
 		if _, err := Setup(bad); err == nil {
 			t.Errorf("accepted %+v", bad)
 		}
+	}
+}
+
+// Names and paths in messages come from other people's repositories and from
+// requests. They must not control the terminal of whoever reads the log.
+func TestConsole_ShowsControlCharacters(t *testing.T) {
+	var out strings.Builder
+	logger := zerolog.New(console(&out))
+	logger.Warn().Str("rule", "a\x1b[31m\u009b").Err(errors.New("b\x1b]0;x\a\nfake")).Msg("c\x1b[2J\u202e\r")
+	got := out.String()
+	for _, bad := range []string{"\x1b[31m\u009b", "\x1b]", "\x1b[2J", "\u202e", "\a", "\r", "\u009b"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("%q passed through: %q", bad, got)
+		}
+	}
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "fake") {
+		t.Errorf("got %q", got)
 	}
 }

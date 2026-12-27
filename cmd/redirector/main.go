@@ -45,7 +45,7 @@ func main() {
 		err = serve(args)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintln(os.Stderr, "Error:", logging.CleanError(err))
 		os.Exit(1)
 	}
 }
@@ -115,7 +115,7 @@ func triggerReload(args []string, out io.Writer) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("reload failed (HTTP %d): %q", resp.StatusCode, body)
 	}
-	_, _ = fmt.Fprintf(out, "Reloaded: %s\n", strings.TrimSpace(string(body)))
+	_, _ = fmt.Fprintf(out, "Reloaded: %s\n", logging.Clean(strings.TrimSpace(string(body))))
 	return nil
 }
 

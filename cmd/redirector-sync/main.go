@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
@@ -30,20 +31,20 @@ var (
 
 // ANSI color codes for lint output.
 const (
-	colorReset   = "\033[0m"
-	colorRed     = "\033[31m"
-	colorGreen   = "\033[32m"
-	colorYellow  = "\033[33m"
-	colorBlue    = "\033[34m"
-	colorMagenta = "\033[35m"
-	colorCyan    = "\033[36m"
-	colorBold    = "\033[1m"
+	colorReset   style = "\033[0m"
+	colorRed     style = "\033[31m"
+	colorGreen   style = "\033[32m"
+	colorYellow  style = "\033[33m"
+	colorBlue    style = "\033[34m"
+	colorMagenta style = "\033[35m"
+	colorCyan    style = "\033[36m"
+	colorBold    style = "\033[1m"
 )
 
 func main() {
 	if err := run(); err != nil {
 		if !errors.Is(err, errLint) {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			fmt.Fprintln(os.Stderr, "Error:", logging.CleanError(err))
 		}
 		os.Exit(1)
 	}
@@ -161,15 +162,40 @@ func printResult(result *lint.Result, asJSON, quiet bool) error {
 }
 
 func outputJSON(result any) {
-	encoder := json.NewEncoder(os.Stdout)
-	encoder.SetIndent("", "  ")
-	encoder.Encode(result)
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil { // not possible with these types
+		panic(err)
+	}
+	// JSON only escapes some control characters.
+	var out strings.Builder
+	for _, r := range string(data) {
+		if r != '\n' && !unicode.IsPrint(r) && r <= 0xffff {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	fmt.Println(out.String())
+}
+
+// style is an escape sequence of our own.
+type style string
+
+// printf prints text that may come from other people's rules: control
+// characters in strings are replaced, except for styles.
+func printf(format string, args ...any) {
+	for i, arg := range args {
+		if s, ok := arg.(string); ok {
+			args[i] = logging.Clean(s)
+		}
+	}
+	fmt.Printf(format, args...)
 }
 
 func outputText(result *lint.Result, quiet bool) {
-	fmt.Printf("%s%sThe Redirector - Config Linter%s\n", colorBold, colorBlue, colorReset)
-	fmt.Printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
-	fmt.Printf("Loaded %d rules\n\n", result.RulesCount)
+	printf("%s%sThe Redirector - Config Linter%s\n", colorBold, colorBlue, colorReset)
+	printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+	printf("Loaded %d rules\n\n", result.RulesCount)
 
 	errors := result.Errors()
 	warnings := result.Warnings()
@@ -181,7 +207,7 @@ func outputText(result *lint.Result, quiet bool) {
 	}
 
 	if len(errors) > 0 {
-		fmt.Printf("%s%s✗ ERRORS (%d)%s\n", colorBold, colorRed, len(errors), colorReset)
+		printf("%s%s✗ ERRORS (%d)%s\n", colorBold, colorRed, len(errors), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		for _, issue := range errors {
 			printIssue(issue)
@@ -190,7 +216,7 @@ func outputText(result *lint.Result, quiet bool) {
 	}
 
 	if len(warnings) > 0 && !quiet {
-		fmt.Printf("%s%s⚠ WARNINGS (%d)%s\n", colorBold, colorYellow, len(warnings), colorReset)
+		printf("%s%s⚠ WARNINGS (%d)%s\n", colorBold, colorYellow, len(warnings), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		for _, issue := range warnings {
 			printIssue(issue)
@@ -199,7 +225,7 @@ func outputText(result *lint.Result, quiet bool) {
 	}
 
 	if len(infos) > 0 && !quiet {
-		fmt.Printf("%s%sℹ SUGGESTIONS (%d)%s\n", colorBold, colorBlue, len(infos), colorReset)
+		printf("%s%sℹ SUGGESTIONS (%d)%s\n", colorBold, colorBlue, len(infos), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		for _, issue := range infos {
 			printIssue(issue)
@@ -209,9 +235,9 @@ func outputText(result *lint.Result, quiet bool) {
 
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	if len(errors) == 0 && len(warnings) == 0 {
-		fmt.Printf("%s%s✓ No issues found!%s\n", colorBold, colorGreen, colorReset)
+		printf("%s%s✓ No issues found!%s\n", colorBold, colorGreen, colorReset)
 	} else {
-		fmt.Printf("Found: %s%d errors%s, %s%d warnings%s, %d suggestions\n",
+		printf("Found: %s%d errors%s, %s%d warnings%s, %d suggestions\n",
 			colorRed, len(errors), colorReset,
 			colorYellow, len(warnings), colorReset,
 			len(infos))
@@ -219,27 +245,27 @@ func outputText(result *lint.Result, quiet bool) {
 }
 
 func outputMultiSourceText(result *lint.MultiSourceResult, quiet bool) {
-	fmt.Printf("%s%sThe Redirector - Multi-Team Config Linter%s\n", colorBold, colorBlue, colorReset)
-	fmt.Printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
+	printf("%s%sThe Redirector - Multi-Team Config Linter%s\n", colorBold, colorBlue, colorReset)
+	printf("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
 
-	fmt.Printf("Sources: %d | Total Rules: %d\n", len(result.Sources), result.TotalRules)
+	printf("Sources: %d | Total Rules: %d\n", len(result.Sources), result.TotalRules)
 	for _, src := range result.Sources {
-		fmt.Printf("  • %s%s%s: %d rules\n", colorCyan, src, colorReset, result.RulesPerSource[src])
+		printf("  • %s%s%s: %d rules\n", colorCyan, src, colorReset, result.RulesPerSource[src])
 	}
 	fmt.Println()
 
 	if len(result.Conflicts) > 0 {
-		fmt.Printf("%s%s⚠ TEAM CONFLICTS (%d)%s\n", colorBold, colorRed, len(result.Conflicts), colorReset)
+		printf("%s%s⚠ TEAM CONFLICTS (%d)%s\n", colorBold, colorRed, len(result.Conflicts), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		fmt.Println("These rules from different teams may conflict at runtime:")
 		fmt.Println()
 
 		for i, conflict := range result.Conflicts {
-			fmt.Printf("  %s%d. %s%s\n", colorYellow, i+1, conflict.Description, colorReset)
-			fmt.Printf("     Path: %s%s%s\n", colorMagenta, conflict.Path, colorReset)
-			fmt.Printf("     Teams: %s\n", strings.Join(conflict.Sources, " vs "))
-			fmt.Printf("     Rules: %s\n", strings.Join(conflict.RuleIDs, ", "))
-			fmt.Printf("     Type: %s\n", conflict.MatchType)
+			printf("  %s%d. %s%s\n", colorYellow, i+1, conflict.Description, colorReset)
+			printf("     Path: %s%s%s\n", colorMagenta, conflict.Path, colorReset)
+			printf("     Teams: %s\n", strings.Join(conflict.Sources, " vs "))
+			printf("     Rules: %s\n", strings.Join(conflict.RuleIDs, ", "))
+			printf("     Type: %s\n", conflict.MatchType)
 			fmt.Println()
 		}
 	}
@@ -256,7 +282,7 @@ func outputMultiSourceText(result *lint.MultiSourceResult, quiet bool) {
 	}
 
 	if len(errors) > 0 {
-		fmt.Printf("%s%s✗ ERRORS (%d)%s\n", colorBold, colorRed, len(errors), colorReset)
+		printf("%s%s✗ ERRORS (%d)%s\n", colorBold, colorRed, len(errors), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		for _, issue := range errors {
 			printIssue(issue)
@@ -265,7 +291,7 @@ func outputMultiSourceText(result *lint.MultiSourceResult, quiet bool) {
 	}
 
 	if len(warnings) > 0 && !quiet {
-		fmt.Printf("%s%s⚠ WARNINGS (%d)%s\n", colorBold, colorYellow, len(warnings), colorReset)
+		printf("%s%s⚠ WARNINGS (%d)%s\n", colorBold, colorYellow, len(warnings), colorReset)
 		fmt.Println("─────────────────────────────────────────────────────────────────")
 		for _, issue := range warnings {
 			printIssue(issue)
@@ -275,22 +301,22 @@ func outputMultiSourceText(result *lint.MultiSourceResult, quiet bool) {
 
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	if len(result.Conflicts) == 0 && len(errors) == 0 && len(warnings) == 0 {
-		fmt.Printf("%s%s✓ No conflicts or issues found between teams!%s\n", colorBold, colorGreen, colorReset)
+		printf("%s%s✓ No conflicts or issues found between teams!%s\n", colorBold, colorGreen, colorReset)
 	} else {
-		fmt.Printf("Found: %s%d conflicts%s, %s%d errors%s, %s%d warnings%s\n",
+		printf("Found: %s%d conflicts%s, %s%d errors%s, %s%d warnings%s\n",
 			colorRed, len(result.Conflicts), colorReset,
 			colorRed, len(errors), colorReset,
 			colorYellow, len(warnings), colorReset)
 
 		if len(result.Conflicts) > 0 {
-			fmt.Printf("\n%sRecommendation:%s Teams should coordinate on conflicting paths or use\n", colorBold, colorReset)
-			fmt.Printf("different path prefixes to avoid runtime conflicts.\n")
+			printf("\n%sRecommendation:%s Teams should coordinate on conflicting paths or use\n", colorBold, colorReset)
+			printf("different path prefixes to avoid runtime conflicts.\n")
 		}
 	}
 }
 
 func printIssue(issue lint.Issue) {
-	var color string
+	var color style
 	switch issue.Severity {
 	case lint.SeverityError:
 		color = colorRed
@@ -305,9 +331,9 @@ func printIssue(issue lint.Issue) {
 		ruleInfo = fmt.Sprintf("[%s] ", issue.RuleID)
 	}
 
-	fmt.Printf("  %s%s%s%s\n", color, ruleInfo, issue.Message, colorReset)
+	printf("  %s%s%s%s\n", color, ruleInfo, issue.Message, colorReset)
 
 	if issue.Suggestion != "" {
-		fmt.Printf("    %s→ %s%s\n", colorGreen, issue.Suggestion, colorReset)
+		printf("    %s→ %s%s\n", colorGreen, issue.Suggestion, colorReset)
 	}
 }
