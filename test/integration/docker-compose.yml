@@ -1,92 +1,66 @@
-# Integration test infrastructure for The Redirector
-# All services are free and don't require cloud accounts
-
+# Emulators for the integration tests. No cloud accounts are needed.
+#
+# Images are pinned, so that a new release cannot break the tests. The ports
+# are only reachable from this machine and can be changed, for example with
+# ETCD_PORT=12379.
 services:
-  # LocalStack - AWS Services Emulator (S3, SSM, Secrets Manager)
-  # https://github.com/localstack/localstack
   localstack:
-    image: localstack/localstack:latest
+    # The last release that runs without an account.
+    image: localstack/localstack:4.14.0@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
     ports:
-      - "4566:4566"  # Main endpoint
+      - "127.0.0.1:${LOCALSTACK_PORT:-4566}:4566"
     environment:
-      - SERVICES=s3,ssm,secretsmanager
-      - DEBUG=0
-      - DEFAULT_REGION=us-east-1
-      - AWS_ACCESS_KEY_ID=test
-      - AWS_SECRET_ACCESS_KEY=test
+      SERVICES: s3,ssm,secretsmanager
+      EAGER_SERVICE_LOADING: "1"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
-      interval: 5s
+      interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 40
 
-  # Azurite - Azure Storage Emulator
-  # https://github.com/Azure/Azurite
   azurite:
-    image: mcr.microsoft.com/azure-storage/azurite:latest
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     ports:
-      - "10000:10000"  # Blob service
-      - "10001:10001"  # Queue service
-      - "10002:10002"  # Table service
-    command: azurite --blobHost 0.0.0.0 --queueHost 0.0.0.0 --tableHost 0.0.0.0 --skipApiVersionCheck
+      - "127.0.0.1:${AZURITE_PORT:-10000}:10000"
+    command: azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
     healthcheck:
-      test: ["CMD", "nc", "-z", "localhost", "10000"]
-      interval: 5s
+      test: ["CMD", "nc", "-z", "127.0.0.1", "10000"]
+      interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 20
 
-  # Fake GCS Server - Google Cloud Storage Emulator
-  # https://github.com/fsouza/fake-gcs-server
   fake-gcs:
-    image: fsouza/fake-gcs-server:latest
+    image: fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef
     ports:
-      - "4443:4443"
-    command: ["-scheme", "http", "-port", "4443", "-external-url", "http://localhost:4443", "-public-host", "localhost:4443"]
+      - "127.0.0.1:${GCS_PORT:-4443}:4443"
+    command: ["-scheme", "http", "-port", "4443", "-public-host", "127.0.0.1:${GCS_PORT:-4443}"]
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:4443/storage/v1/b"]
-      interval: 5s
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:4443/storage/v1/b"]
+      interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 20
 
-  # Consul - Service Discovery and KV Store
-  # https://www.consul.io/
   consul:
-    image: hashicorp/consul:latest
+    image: hashicorp/consul:2.1.1@sha256:a88c5e1c766c8060c70310127b045ab9073b97e7bbeb81da63906c8e23738e04
     ports:
-      - "8500:8500"
-      - "8600:8600/udp"
+      - "127.0.0.1:${CONSUL_PORT:-8500}:8500"
     command: agent -dev -client=0.0.0.0
     healthcheck:
       test: ["CMD", "consul", "members"]
-      interval: 5s
+      interval: 3s
       timeout: 5s
-      retries: 10
+      retries: 20
 
-  # etcd - Distributed KV Store
-  # https://etcd.io/
   etcd:
-    image: gcr.io/etcd-development/etcd:v3.5.9
+    image: gcr.io/etcd-development/etcd:v3.7.5@sha256:330f243d2836a7d6af3d0468c64d308b7db17cc932e0836fabb0f2e28518c58b
     ports:
-      - "2379:2379"
-      - "2380:2380"
+      - "127.0.0.1:${ETCD_PORT:-2379}:2379"
     command:
       - /usr/local/bin/etcd
-      - --name=node1
-      - --data-dir=/etcd-data
       - --listen-client-urls=http://0.0.0.0:2379
-      - --advertise-client-urls=http://localhost:2379
-      - --listen-peer-urls=http://0.0.0.0:2380
-      - --initial-advertise-peer-urls=http://etcd:2380
-      - --initial-cluster=node1=http://etcd:2380
-      - --initial-cluster-state=new
-      - --initial-cluster-token=etcd-cluster
+      - --advertise-client-urls=http://127.0.0.1:2379
     healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 5s
+      test: ["CMD", "/usr/local/bin/etcdctl", "endpoint", "health"]
+      interval: 3s
       timeout: 5s
-      retries: 10
-
-# Network for inter-service communication
-networks:
-  default:
-    name: redirector-test-network
+      retries: 20
