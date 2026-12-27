@@ -95,7 +95,7 @@ func NewParameterStoreSource(ctx context.Context, cfg ParameterStoreSourceConfig
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("loading AWS config: %w", clean(err))
 	}
 
 	// Create SSM client options
@@ -163,7 +163,7 @@ func (p *ParameterStoreSource) fetchSingle(ctx context.Context) ([]byte, error) 
 
 	result, err := p.client.GetParameter(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("getting parameter %s: %w", p.cfg.Path, err)
+		return nil, fmt.Errorf("getting parameter %s: %w", p.cfg.Path, clean(err))
 	}
 
 	if result.Parameter == nil || result.Parameter.Value == nil {
@@ -207,7 +207,7 @@ func (p *ParameterStoreSource) fetchHierarchy(ctx context.Context) ([]byte, erro
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("getting parameters by path: %w", err)
+			return nil, fmt.Errorf("getting parameters by path: %w", clean(err))
 		}
 		parameters = append(parameters, page.Parameters...)
 	}
@@ -263,7 +263,7 @@ func (p *ParameterStoreSource) mergeParameters(parameters []types.Parameter) ([]
 		}
 		var value any
 		if err := yaml.Unmarshal([]byte(*param.Value), &value); err != nil {
-			return nil, fmt.Errorf("parsing parameter %s: %w", *param.Name, err)
+			return nil, fmt.Errorf("parsing parameter %s: %w", *param.Name, clean(err))
 		}
 		switch name := paramName(*param.Name, p.cfg.Path); name {
 		case "server", "defaults":
@@ -306,7 +306,7 @@ func (p *ParameterStoreSource) Watch(ctx context.Context) (<-chan *config.Config
 			case <-ticker.C:
 				changed, err := bounded(ctx, p.hasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking Parameter Store for changes")
+					log.Error().Err(clean(err)).Msg("Error checking Parameter Store for changes")
 					continue
 				}
 
@@ -316,7 +316,7 @@ func (p *ParameterStoreSource) Watch(ctx context.Context) (<-chan *config.Config
 
 				cfg, err := bounded(ctx, p.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from Parameter Store")
+					log.Error().Err(clean(err)).Msg("Error fetching config from Parameter Store")
 					continue
 				}
 
@@ -361,7 +361,7 @@ func (p *ParameterStoreSource) hasSingleChanged(ctx context.Context, lastVersion
 
 	result, err := p.client.GetParameter(ctx, input)
 	if err != nil {
-		return false, fmt.Errorf("getting parameter: %w", err)
+		return false, fmt.Errorf("getting parameter: %w", clean(err))
 	}
 
 	if result.Parameter == nil {
@@ -400,7 +400,7 @@ func (p *ParameterStoreSource) hasHierarchyChanged(ctx context.Context, lastVers
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(ctx)
 		if err != nil {
-			return false, fmt.Errorf("getting parameters by path: %w", err)
+			return false, fmt.Errorf("getting parameters by path: %w", clean(err))
 		}
 
 		for _, param := range page.Parameters {
@@ -454,7 +454,7 @@ func (p *ParameterStoreSource) Validate(ctx context.Context) error {
 
 		result, err := p.client.GetParametersByPath(ctx, input)
 		if err != nil {
-			return fmt.Errorf("validating Parameter Store access: %w", err)
+			return fmt.Errorf("validating Parameter Store access: %w", clean(err))
 		}
 
 		if len(result.Parameters) == 0 {
@@ -471,7 +471,7 @@ func (p *ParameterStoreSource) Validate(ctx context.Context) error {
 
 	_, err := p.client.GetParameter(ctx, input)
 	if err != nil {
-		return fmt.Errorf("validating Parameter Store access: %w", err)
+		return fmt.Errorf("validating Parameter Store access: %w", clean(err))
 	}
 
 	return nil

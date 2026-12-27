@@ -88,7 +88,7 @@ func do(client *http.Client, req *http.Request) (*http.Response, error) {
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err
 		}
-		return nil, fmt.Errorf("requesting %s: %w", safeURL(req.URL), err)
+		return nil, fmt.Errorf("requesting %s: %w", safeURL(req.URL), clean(err))
 	}
 	return resp, nil
 }

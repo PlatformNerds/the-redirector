@@ -122,7 +122,7 @@ func (a *GitLabOAuthAuth) refreshToken(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(ctx, "POST", a.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
-		return fmt.Errorf("creating refresh request: %w", err)
+		return fmt.Errorf("creating refresh request: %w", clean(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
@@ -345,7 +345,7 @@ func (g *GitLabSource) branchHead(ctx context.Context) (string, error) {
 func (g *GitLabSource) newRequest(ctx context.Context, path string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiURL(path), nil)
 	if err != nil {
-		return nil, err
+		return nil, clean(err)
 	}
 	if g.auth != nil {
 		return req, g.auth.AddAuth(req)

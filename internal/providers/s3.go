@@ -86,7 +86,7 @@ func NewS3Source(ctx context.Context, cfg S3SourceConfig) (*S3Source, error) {
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("loading AWS config: %w", clean(err))
 	}
 
 	// Create S3 client options
@@ -165,13 +165,13 @@ func (s *S3Source) download(ctx context.Context) ([]byte, string, error) {
 
 	result, err := s.client.GetObject(ctx, input)
 	if err != nil {
-		return nil, "", fmt.Errorf("getting object from S3: %w", err)
+		return nil, "", fmt.Errorf("getting object from S3: %w", clean(err))
 	}
 	defer result.Body.Close()
 
 	data, err := readLimited(result.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading S3 object: %w", err)
+		return nil, "", fmt.Errorf("reading S3 object: %w", clean(err))
 	}
 
 	etag := ""
@@ -208,7 +208,7 @@ func (s *S3Source) HasChanged(ctx context.Context) (bool, error) {
 
 	result, err := s.client.HeadObject(ctx, input)
 	if err != nil {
-		return false, fmt.Errorf("head object: %w", err)
+		return false, fmt.Errorf("head object: %w", clean(err))
 	}
 
 	currentETag := ""
@@ -247,7 +247,7 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 			case <-ticker.C:
 				changed, err := bounded(ctx, s.HasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking S3 for changes")
+					log.Error().Err(clean(err)).Msg("Error checking S3 for changes")
 					continue
 				}
 
@@ -257,7 +257,7 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 
 				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from S3")
+					log.Error().Err(clean(err)).Msg("Error fetching config from S3")
 					continue
 				}
 
@@ -282,7 +282,7 @@ func (s *S3Source) Validate(ctx context.Context) error {
 
 	_, err := s.client.HeadObject(ctx, input)
 	if err != nil {
-		return fmt.Errorf("validating S3 access: %w", err)
+		return fmt.Errorf("validating S3 access: %w", clean(err))
 	}
 
 	return nil

@@ -98,7 +98,7 @@ func NewSecretsManagerSource(ctx context.Context, cfg SecretsManagerSourceConfig
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("loading AWS config: %w", clean(err))
 	}
 
 	// Create Secrets Manager client options
@@ -168,7 +168,7 @@ func (s *SecretsManagerSource) getSecret(ctx context.Context) ([]byte, error) {
 
 	result, err := s.client.GetSecretValue(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("getting secret %s: %w", s.cfg.SecretID, err)
+		return nil, fmt.Errorf("getting secret %s: %w", s.cfg.SecretID, clean(err))
 	}
 
 	var data []byte
@@ -217,7 +217,7 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 			case <-ticker.C:
 				changed, err := bounded(ctx, s.hasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking Secrets Manager for changes")
+					log.Error().Err(clean(err)).Msg("Error checking Secrets Manager for changes")
 					continue
 				}
 
@@ -233,7 +233,7 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 
 				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from Secrets Manager")
+					log.Error().Err(clean(err)).Msg("Error fetching config from Secrets Manager")
 					continue
 				}
 
@@ -266,7 +266,7 @@ func (s *SecretsManagerSource) hasChanged(ctx context.Context) (bool, error) {
 
 	result, err := s.client.DescribeSecret(ctx, input)
 	if err != nil {
-		return false, fmt.Errorf("describing secret: %w", err)
+		return false, fmt.Errorf("describing secret: %w", clean(err))
 	}
 
 	// Check if the current version has changed
@@ -306,7 +306,7 @@ func (s *SecretsManagerSource) Validate(ctx context.Context) error {
 
 	result, err := s.client.DescribeSecret(ctx, input)
 	if err != nil {
-		return fmt.Errorf("validating Secrets Manager access: %w", err)
+		return fmt.Errorf("validating Secrets Manager access: %w", clean(err))
 	}
 
 	// Check if secret is marked for deletion

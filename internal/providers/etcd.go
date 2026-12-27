@@ -111,14 +111,14 @@ func NewEtcdSource(ctx context.Context, cfg EtcdSourceConfig) (*EtcdSource, erro
 	if cfg.TLSConfig != nil {
 		tlsConfig, err := buildEtcdTLSConfig(cfg.TLSConfig)
 		if err != nil {
-			return nil, fmt.Errorf("building TLS config: %w", err)
+			return nil, fmt.Errorf("building TLS config: %w", clean(err))
 		}
 		etcdCfg.TLS = tlsConfig
 	}
 
 	client, err := clientv3.New(etcdCfg)
 	if err != nil {
-		return nil, fmt.Errorf("creating etcd client: %w", err)
+		return nil, fmt.Errorf("creating etcd client: %w", clean(err))
 	}
 
 	return &EtcdSource{
@@ -138,7 +138,7 @@ func buildEtcdTLSConfig(cfg *EtcdTLSConfig) (*tls.Config, error) {
 	if cfg.CertFile != "" && cfg.KeyFile != "" {
 		cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 		if err != nil {
-			return nil, fmt.Errorf("loading client cert: %w", err)
+			return nil, fmt.Errorf("loading client cert: %w", clean(err))
 		}
 		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
@@ -146,7 +146,7 @@ func buildEtcdTLSConfig(cfg *EtcdTLSConfig) (*tls.Config, error) {
 	if cfg.CAFile != "" {
 		caCert, err := os.ReadFile(cfg.CAFile)
 		if err != nil {
-			return nil, fmt.Errorf("reading CA file: %w", err)
+			return nil, fmt.Errorf("reading CA file: %w", clean(err))
 		}
 		caCertPool := x509.NewCertPool()
 		if !caCertPool.AppendCertsFromPEM(caCert) {
@@ -170,7 +170,7 @@ func (e *EtcdSource) Fetch(ctx context.Context) (*config.Config, error) {
 
 	resp, err := e.client.Get(ctx, e.cfg.Key)
 	if err != nil {
-		return nil, fmt.Errorf("getting key %s: %w", e.cfg.Key, err)
+		return nil, fmt.Errorf("getting key %s: %w", e.cfg.Key, clean(err))
 	}
 
 	if len(resp.Kvs) == 0 {
@@ -244,7 +244,7 @@ func (e *EtcdSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 					}
 
 					if wresp.Err() != nil {
-						log.Error().Err(wresp.Err()).Msg("etcd watch error")
+						log.Error().Err(clean(wresp.Err())).Msg("etcd watch error")
 						break watchLoop
 					}
 
@@ -253,7 +253,7 @@ func (e *EtcdSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 							// Key was updated
 							cfg, err := config.ParseBytes(ev.Kv.Value)
 							if err != nil {
-								log.Error().Err(err).Msg("Error parsing config from etcd")
+								log.Error().Err(clean(err)).Msg("Error parsing config from etcd")
 								continue
 							}
 
@@ -304,7 +304,7 @@ func (e *EtcdSource) Validate(ctx context.Context) error {
 
 	resp, err := e.client.Get(ctx, e.cfg.Key)
 	if err != nil {
-		return fmt.Errorf("validating etcd access: %w", err)
+		return fmt.Errorf("validating etcd access: %w", clean(err))
 	}
 
 	if len(resp.Kvs) == 0 {

@@ -4,7 +4,9 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -103,6 +105,9 @@ func NewConsulSource(cfg ConsulSourceConfig) (*ConsulSource, error) {
 	// Build Consul client config
 	consulCfg := api.DefaultConfig()
 
+	if strings.Contains(cfg.Address, "@") {
+		return nil, errors.New("address cannot contain credentials; use token")
+	}
 	if cfg.Address != "" {
 		consulCfg.Address = cfg.Address
 	}
@@ -137,7 +142,7 @@ func NewConsulSource(cfg ConsulSourceConfig) (*ConsulSource, error) {
 
 	client, err := api.NewClient(consulCfg)
 	if err != nil {
-		return nil, fmt.Errorf("creating Consul client: %w", err)
+		return nil, fmt.Errorf("creating Consul client: %w", clean(err))
 	}
 
 	// Build query options
@@ -168,7 +173,7 @@ func (c *ConsulSource) Fetch(ctx context.Context) (*config.Config, error) {
 
 	pair, meta, err := kv.Get(c.cfg.Key, c.queryOpts.WithContext(ctx))
 	if err != nil {
-		return nil, fmt.Errorf("getting key %s: %w", c.cfg.Key, err)
+		return nil, fmt.Errorf("getting key %s: %w", c.cfg.Key, clean(err))
 	}
 
 	if pair == nil {
@@ -234,7 +239,7 @@ func (c *ConsulSource) Watch(ctx context.Context) (<-chan *config.Config, error)
 				if ctx.Err() != nil {
 					return // Context canceled
 				}
-				log.Error().Err(err).Msg("Error watching Consul key")
+				log.Error().Err(clean(err)).Msg("Error watching Consul key")
 				time.Sleep(time.Second) // Brief delay before retry
 				continue
 			}
@@ -256,7 +261,7 @@ func (c *ConsulSource) Watch(ctx context.Context) (<-chan *config.Config, error)
 
 			cfg, err := config.ParseBytes(pair.Value)
 			if err != nil {
-				log.Error().Err(err).Msg("Error parsing config from Consul")
+				log.Error().Err(clean(err)).Msg("Error parsing config from Consul")
 				continue
 			}
 
@@ -287,7 +292,7 @@ func (c *ConsulSource) Validate(ctx context.Context) error {
 
 	pair, _, err := kv.Get(c.cfg.Key, c.queryOpts.WithContext(ctx))
 	if err != nil {
-		return fmt.Errorf("validating Consul access: %w", err)
+		return fmt.Errorf("validating Consul access: %w", clean(err))
 	}
 
 	if pair == nil {

@@ -148,7 +148,7 @@ func (a *GitHubAppAuth) exchangeForInstallationToken(ctx context.Context, signed
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("creating token request: %w", err)
+		return "", time.Time{}, fmt.Errorf("creating token request: %w", clean(err))
 	}
 
 	req.Header.Set("Authorization", "Bearer "+signedJWT)
@@ -463,7 +463,7 @@ func (g *GitHubSource) newRequest(ctx context.Context, path string) (*http.Reque
 	u := fmt.Sprintf("%s/repos/%s/%s%s", g.baseURL, url.PathEscape(g.owner), url.PathEscape(g.repo), path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, clean(err)
 	}
 	return req, g.addAuthHeader(ctx, req)
 }

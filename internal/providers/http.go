@@ -82,7 +82,7 @@ func (h *HTTPSource) Name() string {
 func (h *HTTPSource) Fetch(ctx context.Context) (*config.Config, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, fmt.Errorf("creating request: %w", clean(err))
 	}
 	h.addHeaders(req)
 	return h.cache.fetch(h.client, req)
@@ -117,7 +117,7 @@ func (h *HTTPSource) SupportsWatch() bool {
 func (h *HTTPSource) Validate(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, "HEAD", h.url, nil)
 	if err != nil {
-		return fmt.Errorf("creating request: %w", err)
+		return fmt.Errorf("creating request: %w", clean(err))
 	}
 
 	h.addHeaders(req)
