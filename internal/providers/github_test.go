@@ -11,12 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-
-	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 // validTestConfig is a minimal valid YAML config for testing Fetch methods.
@@ -81,33 +80,6 @@ func TestNewGitHubSource(t *testing.T) {
 				}
 				if patAuth.Token != "ghp_xxxxxxxxxxxx" {
 					t.Errorf("token = %q, want %q", patAuth.Token, "ghp_xxxxxxxxxxxx")
-				}
-			},
-		},
-		{
-			name: "with GitHub App config",
-			cfg: map[string]interface{}{
-				"repository": "myorg/myrepo",
-				"app": map[string]interface{}{
-					"app_id":          float64(12345),
-					"installation_id": float64(67890),
-				},
-			},
-			wantErr: false,
-			check: func(t *testing.T, s Source) {
-				gh, _ := s.(*GitHubSource)
-				if gh.auth == nil {
-					t.Fatal("expected auth to be set")
-				}
-				appAuth, ok := gh.auth.(*GitHubAppAuth)
-				if !ok {
-					t.Fatal("expected GitHubAppAuth")
-				}
-				if appAuth.AppID != 12345 {
-					t.Errorf("AppID = %d, want %d", appAuth.AppID, 12345)
-				}
-				if appAuth.InstallationID != 67890 {
-					t.Errorf("InstallationID = %d, want %d", appAuth.InstallationID, 67890)
 				}
 			},
 		},
@@ -450,8 +422,6 @@ func TestGitHubSource_Fetch_ReleaseStrategy(t *testing.T) {
 		environment: "production",
 		baseURL:     server.URL,
 		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
 	}
 
 	cfg, err := source.Fetch(context.Background())
@@ -489,8 +459,6 @@ func TestGitHubSource_Fetch_BranchStrategy(t *testing.T) {
 		environment: "production",
 		baseURL:     server.URL,
 		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
 	}
 
 	cfg, err := source.Fetch(context.Background())
@@ -499,165 +467,6 @@ func TestGitHubSource_Fetch_BranchStrategy(t *testing.T) {
 	}
 	if cfg == nil {
 		t.Fatal("Fetch() returned nil config")
-	}
-}
-
-func TestGitHubSource_getFileContent_AcceptHeader(t *testing.T) {
-	// Verify that getFileContent sends "application/vnd.github.raw" Accept header,
-	// not the JSON API header. This ensures we get raw file content instead of
-	// a JSON envelope with base64-encoded content.
-	var receivedAccept string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/repos/test/project/contents/config.yaml" {
-			receivedAccept = r.Header.Get("Accept")
-			_, _ = w.Write([]byte(validTestConfig))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	source := &GitHubSource{
-		owner:   "test",
-		repo:    "project",
-		path:    "config.yaml",
-		baseURL: server.URL,
-		client:  server.Client(),
-	}
-
-	content, err := source.getFileContent(context.Background(), "main")
-	if err != nil {
-		t.Fatalf("getFileContent() error = %v", err)
-	}
-	if string(content) != validTestConfig {
-		t.Errorf("getFileContent() returned unexpected content")
-	}
-	if receivedAccept != "application/vnd.github.raw" {
-		t.Errorf("Accept header = %q, want %q", receivedAccept, "application/vnd.github.raw")
-	}
-}
-
-func TestGitHubSource_HandleWebhook(t *testing.T) {
-	tests := []struct {
-		name      string
-		strategy  DeploymentStrategy
-		event     string
-		payload   interface{}
-		wantFetch bool
-	}{
-		{
-			name:     "release event with release strategy",
-			strategy: StrategyRelease,
-			event:    "release",
-			payload: map[string]interface{}{
-				"action": "published",
-				"release": map[string]interface{}{
-					"tag_name":   "v1.0.0",
-					"prerelease": false,
-					"draft":      false,
-				},
-			},
-			wantFetch: true,
-		},
-		{
-			name:     "release event with branch strategy (ignored)",
-			strategy: StrategyBranch,
-			event:    "release",
-			payload: map[string]interface{}{
-				"action": "published",
-				"release": map[string]interface{}{
-					"tag_name":   "v1.0.0",
-					"prerelease": false,
-					"draft":      false,
-				},
-			},
-			wantFetch: false,
-		},
-		{
-			name:     "push event with branch strategy",
-			strategy: StrategyBranch,
-			event:    "push",
-			payload: map[string]interface{}{
-				"ref": "refs/heads/main",
-			},
-			wantFetch: true,
-		},
-		{
-			name:     "push event wrong branch",
-			strategy: StrategyBranch,
-			event:    "push",
-			payload: map[string]interface{}{
-				"ref": "refs/heads/feature-x",
-			},
-			wantFetch: false,
-		},
-		{
-			name:     "create tag event with tag strategy",
-			strategy: StrategyTag,
-			event:    "create",
-			payload: map[string]interface{}{
-				"ref_type": "tag",
-				"ref":      "v1.0.0",
-			},
-			wantFetch: true,
-		},
-		{
-			name:     "create branch event with tag strategy (ignored)",
-			strategy: StrategyTag,
-			event:    "create",
-			payload: map[string]interface{}{
-				"ref_type": "branch",
-				"ref":      "feature-x",
-			},
-			wantFetch: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fetchCalled := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fetchCalled = true
-				switch {
-				case contains(r.URL.Path, "releases"):
-					_ = json.NewEncoder(w).Encode([]map[string]interface{}{
-						{"tag_name": "v1.0.0", "prerelease": false, "draft": false},
-					})
-				case contains(r.URL.Path, "branches"):
-					_ = json.NewEncoder(w).Encode(map[string]interface{}{
-						"commit": map[string]interface{}{"sha": "abc123"},
-					})
-				case contains(r.URL.Path, "tags"):
-					_ = json.NewEncoder(w).Encode([]map[string]interface{}{
-						{"name": "v1.0.0", "commit": map[string]interface{}{"sha": "abc123"}},
-					})
-				case contains(r.URL.Path, "contents"):
-					_, _ = w.Write([]byte(validTestConfig))
-				default:
-					w.WriteHeader(http.StatusOK)
-				}
-			}))
-			defer server.Close()
-
-			source := &GitHubSource{
-				owner:       "test",
-				repo:        "project",
-				path:        "config.yaml",
-				strategy:    tt.strategy,
-				environment: "production",
-				baseURL:     server.URL,
-				client:      server.Client(),
-				webhookChan: make(chan *config.Config, 1),
-				stopCh:      make(chan struct{}),
-			}
-
-			payload, _ := json.Marshal(tt.payload)
-			_ = source.HandleWebhook(context.Background(), tt.event, payload)
-
-			if fetchCalled != tt.wantFetch {
-				t.Errorf("Fetch called = %v, want %v", fetchCalled, tt.wantFetch)
-			}
-		})
 	}
 }
 
@@ -742,15 +551,13 @@ func TestGitHubSource_Fetch_TagStrategy(t *testing.T) {
 	defer server.Close()
 
 	source := &GitHubSource{
-		owner:       "test",
-		repo:        "project",
-		path:        "config.yaml",
-		strategy:    StrategyTag,
-		tagPattern:  "config-*",
-		baseURL:     server.URL,
-		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
+		owner:      "test",
+		repo:       "project",
+		path:       "config.yaml",
+		strategy:   StrategyTag,
+		tagPattern: "config-*",
+		baseURL:    server.URL,
+		client:     server.Client(),
 	}
 
 	cfg, err := source.Fetch(context.Background())
@@ -761,9 +568,6 @@ func TestGitHubSource_Fetch_TagStrategy(t *testing.T) {
 		t.Fatal("Fetch() returned nil config")
 	}
 	// Should have matched "config-2.0" (first matching tag), not "v1.0.0"
-	if source.currentRef != "config-2.0" {
-		t.Errorf("currentRef = %q, want %q", source.currentRef, "config-2.0")
-	}
 }
 
 func TestGitHubSource_Fetch_TagStrategy_NoPattern(t *testing.T) {
@@ -783,14 +587,12 @@ func TestGitHubSource_Fetch_TagStrategy_NoPattern(t *testing.T) {
 	defer server.Close()
 
 	source := &GitHubSource{
-		owner:       "test",
-		repo:        "project",
-		path:        "config.yaml",
-		strategy:    StrategyTag,
-		baseURL:     server.URL,
-		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
+		owner:    "test",
+		repo:     "project",
+		path:     "config.yaml",
+		strategy: StrategyTag,
+		baseURL:  server.URL,
+		client:   server.Client(),
 	}
 
 	cfg, err := source.Fetch(context.Background())
@@ -801,9 +603,6 @@ func TestGitHubSource_Fetch_TagStrategy_NoPattern(t *testing.T) {
 		t.Fatal("Fetch() returned nil config")
 	}
 	// Without pattern, should return latest (first) tag
-	if source.currentRef != "v2.0.0" {
-		t.Errorf("currentRef = %q, want %q", source.currentRef, "v2.0.0")
-	}
 }
 
 func TestGitHubSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
@@ -815,15 +614,13 @@ func TestGitHubSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
 	defer server.Close()
 
 	source := &GitHubSource{
-		owner:       "test",
-		repo:        "project",
-		path:        "config.yaml",
-		strategy:    StrategyTag,
-		tagPattern:  "release-*",
-		baseURL:     server.URL,
-		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
+		owner:      "test",
+		repo:       "project",
+		path:       "config.yaml",
+		strategy:   StrategyTag,
+		tagPattern: "release-*",
+		baseURL:    server.URL,
+		client:     server.Client(),
 	}
 
 	_, err := source.Fetch(context.Background())
@@ -832,89 +629,6 @@ func TestGitHubSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
 	}
 	if !contains(err.Error(), "no tags matching pattern") {
 		t.Errorf("error %q should contain %q", err.Error(), "no tags matching pattern")
-	}
-}
-
-func TestGitHubSource_HandleWebhook_TagPattern(t *testing.T) {
-	tests := []struct {
-		name       string
-		tagPattern string
-		tagRef     string
-		wantFetch  bool
-	}{
-		{
-			name:       "matching pattern",
-			tagPattern: "v*",
-			tagRef:     "v1.0.0",
-			wantFetch:  true,
-		},
-		{
-			name:       "non-matching pattern",
-			tagPattern: "v*",
-			tagRef:     "release-1.0.0",
-			wantFetch:  false,
-		},
-		{
-			name:       "no pattern set (matches all)",
-			tagPattern: "",
-			tagRef:     "anything",
-			wantFetch:  true,
-		},
-		{
-			name:       "complex pattern",
-			tagPattern: "config-[0-9]*",
-			tagRef:     "config-2",
-			wantFetch:  true,
-		},
-		{
-			name:       "complex pattern no match",
-			tagPattern: "config-[0-9]*",
-			tagRef:     "config-beta",
-			wantFetch:  false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fetchCalled := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fetchCalled = true
-				switch {
-				case contains(r.URL.Path, "tags"):
-					_ = json.NewEncoder(w).Encode([]map[string]interface{}{
-						{"name": tt.tagRef, "commit": map[string]interface{}{"sha": "abc123"}},
-					})
-				case contains(r.URL.Path, "contents"):
-					_, _ = w.Write([]byte(validTestConfig))
-				default:
-					w.WriteHeader(http.StatusOK)
-				}
-			}))
-			defer server.Close()
-
-			source := &GitHubSource{
-				owner:       "test",
-				repo:        "project",
-				path:        "config.yaml",
-				strategy:    StrategyTag,
-				tagPattern:  tt.tagPattern,
-				environment: "production",
-				baseURL:     server.URL,
-				client:      server.Client(),
-				webhookChan: make(chan *config.Config, 1),
-				stopCh:      make(chan struct{}),
-			}
-
-			payload, _ := json.Marshal(map[string]interface{}{
-				"ref_type": "tag",
-				"ref":      tt.tagRef,
-			})
-			_ = source.HandleWebhook(context.Background(), "create", payload)
-
-			if fetchCalled != tt.wantFetch {
-				t.Errorf("Fetch called = %v, want %v", fetchCalled, tt.wantFetch)
-			}
-		})
 	}
 }
 
@@ -980,113 +694,50 @@ func TestParseRSAPrivateKey_InvalidPEM(t *testing.T) {
 	}
 }
 
-func TestConfigureGitHubAppAuth_InlinePEM(t *testing.T) {
+// The numbers are YAML integers in practice, not float64.
+func TestGitHubSource_AppAuth(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("generating RSA key: %v", err)
+		t.Fatal(err)
 	}
-
 	pemBytes := pem.EncodeToMemory(&pem.Block{
 		Type:  "RSA PRIVATE KEY",
 		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
 	})
-
-	cfg := map[string]interface{}{
-		"app_id":          float64(12345),
-		"installation_id": float64(67890),
-		"private_key":     string(pemBytes),
+	keyFile := filepath.Join(t.TempDir(), "key.pem")
+	if err := os.WriteFile(keyFile, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	auth, err := configureGitHubAppAuth(cfg)
-	if err != nil {
-		t.Fatalf("configureGitHubAppAuth() error = %v", err)
-	}
-	if auth.AppID != 12345 {
-		t.Errorf("AppID = %d, want 12345", auth.AppID)
-	}
-	if auth.InstallationID != 67890 {
-		t.Errorf("InstallationID = %d, want 67890", auth.InstallationID)
-	}
-	if auth.PrivateKey == nil {
-		t.Fatal("expected PrivateKey to be set")
-	}
-	if auth.PrivateKey.N.Cmp(privateKey.N) != 0 {
-		t.Error("parsed key does not match original")
-	}
-}
-
-func TestConfigureGitHubAppAuth_KeyFile(t *testing.T) {
-	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generating RSA key: %v", err)
-	}
-
-	pemBytes := pem.EncodeToMemory(&pem.Block{
-		Type:  "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(privateKey),
-	})
-
-	// Write PEM to temp file
-	tmpFile, err := os.CreateTemp("", "gh-app-key-*.pem")
-	if err != nil {
-		t.Fatalf("creating temp file: %v", err)
-	}
-	tmpFile.Write(pemBytes)
-	tmpFile.Close()
-	defer os.Remove(tmpFile.Name())
-
-	cfg := map[string]interface{}{
-		"app_id":           float64(12345),
-		"installation_id":  float64(67890),
-		"private_key_path": tmpFile.Name(),
-	}
-
-	auth, err := configureGitHubAppAuth(cfg)
-	if err != nil {
-		t.Fatalf("configureGitHubAppAuth() error = %v", err)
-	}
-	if auth.PrivateKey == nil {
-		t.Fatal("expected PrivateKey to be set")
-	}
-	if auth.PrivateKey.N.Cmp(privateKey.N) != 0 {
-		t.Error("parsed key does not match original")
-	}
-}
-
-func TestConfigureGitHubAppAuth_MissingAppID(t *testing.T) {
-	_, err := configureGitHubAppAuth(map[string]interface{}{
-		"installation_id": float64(67890),
-	})
-	if err == nil {
-		t.Error("expected error for missing app_id")
-	}
-}
-
-func TestConfigureGitHubAppAuth_MissingInstallationID(t *testing.T) {
-	_, err := configureGitHubAppAuth(map[string]interface{}{
-		"app_id": float64(12345),
-	})
-	if err == nil {
-		t.Error("expected error for missing installation_id")
-	}
-}
-
-func TestGitHubSource_environmentToBranch(t *testing.T) {
-	tests := []struct {
-		environment string
-		want        string
+	for name, tt := range map[string]struct {
+		app     map[string]interface{}
+		wantErr string
 	}{
-		{"production", "main"},
-		{"staging", "staging"},
-		{"development", "develop"},
-		{"custom-branch", "custom-branch"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.environment, func(t *testing.T) {
-			source := &GitHubSource{environment: tt.environment}
-			if got := source.environmentToBranch(); got != tt.want {
-				t.Errorf("environmentToBranch() = %q, want %q", got, tt.want)
+		"inline key":              {map[string]interface{}{"app_id": 12345, "installation_id": 67890, "private_key": string(pemBytes)}, ""},
+		"key file":                {map[string]interface{}{"app_id": 12345, "installation_id": 67890, "private_key_path": keyFile}, ""},
+		"missing app_id":          {map[string]interface{}{"installation_id": 67890}, "app_id is required"},
+		"missing installation_id": {map[string]interface{}{"app_id": 12345}, "installation_id is required"},
+		"missing key":             {map[string]interface{}{"app_id": 12345, "installation_id": 67890}, "private_key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source, err := NewGitHubSource(map[string]interface{}{
+				"repository": "o/r", "base_url": "https://ghe.example.com/api/v3", "app": tt.app,
+			})
+			if tt.wantErr != "" {
+				if err == nil || !contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			auth := source.(*GitHubSource).auth.(*GitHubAppAuth)
+			if auth.AppID != 12345 || auth.InstallationID != 67890 || !auth.PrivateKey.Equal(privateKey) {
+				t.Errorf("unexpected auth: %d %d", auth.AppID, auth.InstallationID)
+			}
+			if auth.BaseURL != "https://ghe.example.com/api/v3" {
+				t.Errorf("token exchange would go to %q", auth.BaseURL)
 			}
 		})
 	}

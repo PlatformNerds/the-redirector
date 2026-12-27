@@ -5,7 +5,6 @@ package providers
 import (
 	"context"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -52,57 +51,28 @@ type AzureBlobSourceConfig struct {
 
 // AzureBlobSource fetches configuration from Azure Blob Storage.
 type AzureBlobSource struct {
-	cfg      AzureBlobSourceConfig
-	client   *azblob.Client
-	lastETag string
-	mu       sync.RWMutex
-	stopCh   chan struct{}
-	options  SourceOptions
+	cfg       AzureBlobSourceConfig
+	client    *azblob.Client
+	lastETag  string
+	mu        sync.RWMutex
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	options   SourceOptions
 }
 
 // NewAzureBlobSourceFromMap creates a new Azure Blob source from a config map.
 func NewAzureBlobSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	storageAccount, _ := cfg["storage_account"].(string)
-	container, ok := cfg["container"].(string)
-	if !ok || container == "" {
-		return nil, fmt.Errorf("azureblob source requires 'container'")
+	c := AzureBlobSourceConfig{}
+	if err := decodeConfig("azureblob", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	blobName, ok := cfg["blob_name"].(string)
-	if !ok || blobName == "" {
-		return nil, fmt.Errorf("azureblob source requires 'blob_name'")
+	if err := required("azureblob", "container", c.Container); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := AzureBlobSourceConfig{
-		StorageAccount: storageAccount,
-		Container:      container,
-		BlobName:       blobName,
-		PollInterval:   5 * time.Minute,
+	if err := required("azureblob", "blob_name", c.BlobName); err != nil {
+		return nil, err
 	}
-
-	if connStr, ok := cfg["connection_string"].(string); ok {
-		sourceCfg.ConnectionString = connStr
-	}
-
-	if accountKey, ok := cfg["account_key"].(string); ok {
-		sourceCfg.AccountKey = accountKey
-	}
-
-	if sasToken, ok := cfg["sas_token"].(string); ok {
-		sourceCfg.SASToken = sasToken
-	}
-
-	if useDefault, ok := cfg["use_default_credential"].(bool); ok {
-		sourceCfg.UseDefaultCredential = useDefault
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	return NewAzureBlobSource(context.Background(), sourceCfg)
+	return NewAzureBlobSource(context.Background(), c)
 }
 
 // NewAzureBlobSource creates a new Azure Blob Storage configuration source.
@@ -216,7 +186,7 @@ func (a *AzureBlobSource) download(ctx context.Context) ([]byte, string, error) 
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readLimited(resp.Body)
 	if err != nil {
 		return nil, "", fmt.Errorf("reading blob: %w", err)
 	}
@@ -332,6 +302,6 @@ func (a *AzureBlobSource) Validate(ctx context.Context) error {
 
 // Close releases any resources.
 func (a *AzureBlobSource) Close() error {
-	close(a.stopCh)
+	a.closeOnce.Do(func() { close(a.stopCh) })
 	return nil
 }

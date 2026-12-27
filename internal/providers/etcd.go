@@ -68,70 +68,20 @@ type EtcdSource struct {
 	lastRevision int64 // Revision for change detection
 	mu           sync.RWMutex
 	stopCh       chan struct{}
+	closeOnce    sync.Once
 	options      SourceOptions
 }
 
 // NewEtcdSourceFromMap creates a new etcd source from a config map.
 func NewEtcdSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	key, ok := cfg["key"].(string)
-	if !ok || key == "" {
-		return nil, fmt.Errorf("etcd source requires 'key'")
+	c := EtcdSourceConfig{}
+	if err := decodeConfig("etcd", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := EtcdSourceConfig{
-		Key:            key,
-		Endpoints:      []string{"127.0.0.1:2379"},
-		DialTimeout:    5 * time.Second,
-		RequestTimeout: 10 * time.Second,
+	if err := required("etcd", "key", c.Key); err != nil {
+		return nil, err
 	}
-
-	if endpoints, ok := cfg["endpoints"].([]interface{}); ok {
-		sourceCfg.Endpoints = make([]string, 0, len(endpoints))
-		for _, ep := range endpoints {
-			if epStr, ok := ep.(string); ok {
-				sourceCfg.Endpoints = append(sourceCfg.Endpoints, epStr)
-			}
-		}
-	}
-
-	if username, ok := cfg["username"].(string); ok {
-		sourceCfg.Username = username
-	}
-
-	if password, ok := cfg["password"].(string); ok {
-		sourceCfg.Password = password
-	}
-
-	if dialTimeout, ok := cfg["dial_timeout"].(string); ok {
-		if d, err := time.ParseDuration(dialTimeout); err == nil {
-			sourceCfg.DialTimeout = d
-		}
-	}
-
-	if requestTimeout, ok := cfg["request_timeout"].(string); ok {
-		if d, err := time.ParseDuration(requestTimeout); err == nil {
-			sourceCfg.RequestTimeout = d
-		}
-	}
-
-	// Parse TLS config
-	if tlsCfg, ok := cfg["tls"].(map[string]interface{}); ok {
-		sourceCfg.TLSConfig = &EtcdTLSConfig{}
-		if certFile, ok := tlsCfg["cert_file"].(string); ok {
-			sourceCfg.TLSConfig.CertFile = certFile
-		}
-		if keyFile, ok := tlsCfg["key_file"].(string); ok {
-			sourceCfg.TLSConfig.KeyFile = keyFile
-		}
-		if caFile, ok := tlsCfg["ca_file"].(string); ok {
-			sourceCfg.TLSConfig.CAFile = caFile
-		}
-		if insecure, ok := tlsCfg["insecure_skip_verify"].(bool); ok {
-			sourceCfg.TLSConfig.InsecureSkipVerify = insecure
-		}
-	}
-
-	return NewEtcdSource(context.Background(), sourceCfg)
+	return NewEtcdSource(context.Background(), c)
 }
 
 // NewEtcdSource creates a new etcd KV configuration source.
@@ -366,6 +316,6 @@ func (e *EtcdSource) Validate(ctx context.Context) error {
 
 // Close releases any resources.
 func (e *EtcdSource) Close() error {
-	close(e.stopCh)
+	e.closeOnce.Do(func() { close(e.stopCh) })
 	return e.client.Close()
 }

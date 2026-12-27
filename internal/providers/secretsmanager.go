@@ -43,7 +43,7 @@ type SecretsManagerSourceConfig struct {
 	VersionStage string `yaml:"version_stage" json:"version_stage"`
 
 	// CacheTTL is how long to cache the secret before re-fetching (default: 5m)
-	// Set to 0 to disable caching
+	// A negative value disables caching
 	CacheTTL time.Duration `yaml:"cache_ttl" json:"cache_ttl"`
 
 	// PollInterval for checking changes (default: 5m)
@@ -61,51 +61,20 @@ type SecretsManagerSource struct {
 	cacheExpiry  time.Time // When the cache expires
 	mu           sync.RWMutex
 	stopCh       chan struct{}
+	closeOnce    sync.Once
 	options      SourceOptions
 }
 
 // NewSecretsManagerSourceFromMap creates a new Secrets Manager source from a config map.
 func NewSecretsManagerSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	secretID, ok := cfg["secret_id"].(string)
-	if !ok || secretID == "" {
-		return nil, fmt.Errorf("secretsmanager source requires 'secret_id'")
+	c := SecretsManagerSourceConfig{}
+	if err := decodeConfig("secretsmanager", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := SecretsManagerSourceConfig{
-		SecretID:     secretID,
-		CacheTTL:     5 * time.Minute,
-		PollInterval: 5 * time.Minute,
+	if err := required("secretsmanager", "secret_id", c.SecretID); err != nil {
+		return nil, err
 	}
-
-	if region, ok := cfg["region"].(string); ok {
-		sourceCfg.Region = region
-	}
-
-	if roleARN, ok := cfg["role_arn"].(string); ok {
-		sourceCfg.RoleARN = roleARN
-	}
-
-	if versionID, ok := cfg["version_id"].(string); ok {
-		sourceCfg.VersionID = versionID
-	}
-
-	if versionStage, ok := cfg["version_stage"].(string); ok {
-		sourceCfg.VersionStage = versionStage
-	}
-
-	if cacheTTL, ok := cfg["cache_ttl"].(string); ok {
-		if d, err := time.ParseDuration(cacheTTL); err == nil {
-			sourceCfg.CacheTTL = d
-		}
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	return NewSecretsManagerSource(context.Background(), sourceCfg)
+	return NewSecretsManagerSource(context.Background(), c)
 }
 
 // NewSecretsManagerSource creates a new Secrets Manager configuration source.
@@ -358,6 +327,6 @@ func (s *SecretsManagerSource) InvalidateCache() {
 
 // Close releases any resources.
 func (s *SecretsManagerSource) Close() error {
-	close(s.stopCh)
+	s.closeOnce.Do(func() { close(s.stopCh) })
 	return nil
 }

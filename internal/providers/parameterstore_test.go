@@ -1,6 +1,9 @@
 package providers
 
 import (
+	"github.com/PlatformNerds/the-redirector/internal/config"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"testing"
 )
 
@@ -200,5 +203,28 @@ func TestParameterStoreSource_Registry(t *testing.T) {
 
 	if source.Name() != "parameterstore" {
 		t.Errorf("Name() = %q, want %q", source.Name(), "parameterstore")
+	}
+}
+
+func TestParameterStoreSource_MergeParameters(t *testing.T) {
+	param := func(name, value string) types.Parameter {
+		return types.Parameter{Name: aws.String("/app/" + name), Value: aws.String(value)}
+	}
+	source := &ParameterStoreSource{cfg: ParameterStoreSourceConfig{Path: "/app/"}}
+	data, err := source.mergeParameters([]types.Parameter{
+		param("defaults", `{"status_code": 301}`),
+		param("rules", "- id: a\n  match: {type: exact, path: /a}\n  redirect: {to: https://example.com/a}\n"),
+		param("rule_1", "id: b\nmatch:\n  type: exact\n  path: /b\nredirect:\n  to: https://example.com/b\n"),
+		param("rule_2", `{"id": "c", "match": {"type": "exact", "path": "/c"}, "redirect": {"to": "https://example.com/c"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.ParseBytes(data)
+	if err != nil {
+		t.Fatalf("%v in\n%s", err, data)
+	}
+	if len(cfg.Rules) != 3 || cfg.Rules[2].ID != "c" || cfg.Rules[1].Redirect.Status != 301 {
+		t.Errorf("unexpected rules: %+v", cfg.Rules)
 	}
 }

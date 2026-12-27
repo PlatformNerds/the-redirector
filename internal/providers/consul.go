@@ -74,72 +74,21 @@ type ConsulSource struct {
 	lastIndex uint64 // ModifyIndex for change detection
 	mu        sync.RWMutex
 	stopCh    chan struct{}
+	closeOnce sync.Once
 	options   SourceOptions
 	queryOpts *api.QueryOptions
 }
 
 // NewConsulSourceFromMap creates a new Consul source from a config map.
 func NewConsulSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	key, ok := cfg["key"].(string)
-	if !ok || key == "" {
-		return nil, fmt.Errorf("consul source requires 'key'")
+	c := ConsulSourceConfig{}
+	if err := decodeConfig("consul", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := ConsulSourceConfig{
-		Key:      key,
-		WaitTime: 5 * time.Minute,
+	if err := required("consul", "key", c.Key); err != nil {
+		return nil, err
 	}
-
-	if address, ok := cfg["address"].(string); ok {
-		sourceCfg.Address = address
-	}
-
-	if dc, ok := cfg["datacenter"].(string); ok {
-		sourceCfg.Datacenter = dc
-	}
-
-	if token, ok := cfg["token"].(string); ok {
-		sourceCfg.Token = token
-	}
-
-	if ns, ok := cfg["namespace"].(string); ok {
-		sourceCfg.Namespace = ns
-	}
-
-	if partition, ok := cfg["partition"].(string); ok {
-		sourceCfg.Partition = partition
-	}
-
-	if waitTime, ok := cfg["wait_time"].(string); ok {
-		if d, err := time.ParseDuration(waitTime); err == nil {
-			sourceCfg.WaitTime = d
-		}
-	}
-
-	// Parse TLS config
-	if tlsCfg, ok := cfg["tls"].(map[string]interface{}); ok {
-		sourceCfg.TLSConfig = &ConsulTLSConfig{}
-		if addr, ok := tlsCfg["address"].(string); ok {
-			sourceCfg.TLSConfig.Address = addr
-		}
-		if caFile, ok := tlsCfg["ca_file"].(string); ok {
-			sourceCfg.TLSConfig.CAFile = caFile
-		}
-		if caPath, ok := tlsCfg["ca_path"].(string); ok {
-			sourceCfg.TLSConfig.CAPath = caPath
-		}
-		if certFile, ok := tlsCfg["cert_file"].(string); ok {
-			sourceCfg.TLSConfig.CertFile = certFile
-		}
-		if keyFile, ok := tlsCfg["key_file"].(string); ok {
-			sourceCfg.TLSConfig.KeyFile = keyFile
-		}
-		if insecure, ok := tlsCfg["insecure_skip_verify"].(bool); ok {
-			sourceCfg.TLSConfig.InsecureSkipVerify = insecure
-		}
-	}
-
-	return NewConsulSource(sourceCfg)
+	return NewConsulSource(c)
 }
 
 // NewConsulSource creates a new Consul KV configuration source.
@@ -347,6 +296,6 @@ func (c *ConsulSource) Validate(ctx context.Context) error {
 
 // Close releases any resources.
 func (c *ConsulSource) Close() error {
-	close(c.stopCh)
+	c.closeOnce.Do(func() { close(c.stopCh) })
 	return nil
 }

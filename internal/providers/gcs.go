@@ -5,7 +5,6 @@ package providers
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"sync"
 	"time"
@@ -55,50 +54,23 @@ type GCSSource struct {
 	lastGeneration int64 // GCS object generation for change detection
 	mu             sync.RWMutex
 	stopCh         chan struct{}
+	closeOnce      sync.Once
 	options        SourceOptions
 }
 
 // NewGCSSourceFromMap creates a new GCS source from a config map.
 func NewGCSSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	bucket, ok := cfg["bucket"].(string)
-	if !ok || bucket == "" {
-		return nil, fmt.Errorf("gcs source requires 'bucket'")
+	c := GCSSourceConfig{}
+	if err := decodeConfig("gcs", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	object, ok := cfg["object"].(string)
-	if !ok || object == "" {
-		return nil, fmt.Errorf("gcs source requires 'object'")
+	if err := required("gcs", "bucket", c.Bucket); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := GCSSourceConfig{
-		Bucket:       bucket,
-		Object:       object,
-		PollInterval: 5 * time.Minute,
+	if err := required("gcs", "object", c.Object); err != nil {
+		return nil, err
 	}
-
-	if project, ok := cfg["project"].(string); ok {
-		sourceCfg.Project = project
-	}
-
-	if credsFile, ok := cfg["credentials_file"].(string); ok {
-		sourceCfg.CredentialsFile = credsFile
-	}
-
-	if credsJSON, ok := cfg["credentials_json"].(string); ok {
-		sourceCfg.CredentialsJSON = credsJSON
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	if endpoint, ok := cfg["endpoint"].(string); ok {
-		sourceCfg.Endpoint = endpoint
-	}
-
-	return NewGCSSource(context.Background(), sourceCfg)
+	return NewGCSSource(context.Background(), c)
 }
 
 // NewGCSSource creates a new Google Cloud Storage configuration source.
@@ -178,7 +150,7 @@ func (g *GCSSource) download(ctx context.Context) ([]byte, int64, error) {
 	}
 	defer reader.Close()
 
-	data, err := io.ReadAll(reader)
+	data, err := readLimited(reader)
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading object: %w", err)
 	}
@@ -290,6 +262,6 @@ func (g *GCSSource) Validate(ctx context.Context) error {
 
 // Close releases any resources.
 func (g *GCSSource) Close() error {
-	close(g.stopCh)
+	g.closeOnce.Do(func() { close(g.stopCh) })
 	return g.client.Close()
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/rs/zerolog/log"
+	"gopkg.in/yaml.v3"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
 )
@@ -59,46 +60,21 @@ type ParameterStoreSource struct {
 	lastVersions map[string]int64 // Track parameter versions for change detection
 	mu           sync.RWMutex
 	stopCh       chan struct{}
+	closeOnce    sync.Once
 	options      SourceOptions
 }
 
 // NewParameterStoreSourceFromMap creates a new Parameter Store source from a config map.
 // This is the factory function registered with the Registry.
 func NewParameterStoreSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	path, ok := cfg["path"].(string)
-	if !ok || path == "" {
-		return nil, fmt.Errorf("parameterstore source requires 'path'")
+	c := ParameterStoreSourceConfig{WithDecryption: true}
+	if err := decodeConfig("parameterstore", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := ParameterStoreSourceConfig{
-		Path:           path,
-		WithDecryption: true, // Default to true
-		PollInterval:   time.Minute,
+	if err := required("parameterstore", "path", c.Path); err != nil {
+		return nil, err
 	}
-
-	if region, ok := cfg["region"].(string); ok {
-		sourceCfg.Region = region
-	}
-
-	if roleARN, ok := cfg["role_arn"].(string); ok {
-		sourceCfg.RoleARN = roleARN
-	}
-
-	if decrypt, ok := cfg["with_decryption"].(bool); ok {
-		sourceCfg.WithDecryption = decrypt
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	if recursive, ok := cfg["recursive"].(bool); ok {
-		sourceCfg.Recursive = recursive
-	}
-
-	return NewParameterStoreSource(context.Background(), sourceCfg)
+	return NewParameterStoreSource(context.Background(), c)
 }
 
 // NewParameterStoreSource creates a new Parameter Store configuration source.
@@ -277,82 +253,31 @@ func (p *ParameterStoreSource) mergeParameters(parameters []types.Parameter) ([]
 		}
 	}
 
-	// Build composite configuration from parts
-	var builder strings.Builder
-	builder.WriteString("version: \"1.0\"\n")
-
-	// Collect configuration sections
-	var rulesContent []string
-	var serverContent, defaultsContent string
-
+	// Build the configuration from parts. Each value is parsed on its own, so
+	// JSON, YAML and any indentation work.
+	merged := map[string]any{"version": "1.0"}
+	rules := []any{}
 	for _, param := range parameters {
 		if param.Name == nil || param.Value == nil {
 			continue
 		}
-
-		name := paramName(*param.Name, p.cfg.Path)
-		value := *param.Value
-
-		switch name {
-		case "server":
-			serverContent = value
-		case "defaults":
-			defaultsContent = value
-		case "rules":
-			// Assume this is a YAML/JSON array of rules
-			rulesContent = append(rulesContent, value)
+		var value any
+		if err := yaml.Unmarshal([]byte(*param.Value), &value); err != nil {
+			return nil, fmt.Errorf("parsing parameter %s: %w", *param.Name, err)
+		}
+		switch name := paramName(*param.Name, p.cfg.Path); name {
+		case "server", "defaults":
+			merged[name] = value
 		default:
-			// Treat as individual rule content
-			rulesContent = append(rulesContent, value)
-		}
-
-		log.Debug().
-			Str("path", *param.Name).
-			Str("name", name).
-			Msg("Processed parameter")
-	}
-
-	// Write server section
-	if serverContent != "" {
-		builder.WriteString("\nserver:\n")
-		for _, line := range strings.Split(serverContent, "\n") {
-			if line != "" {
-				builder.WriteString("  ")
-				builder.WriteString(line)
-				builder.WriteString("\n")
+			if list, ok := value.([]any); ok {
+				rules = append(rules, list...)
+			} else {
+				rules = append(rules, value)
 			}
 		}
 	}
-
-	// Write defaults section
-	if defaultsContent != "" {
-		builder.WriteString("\ndefaults:\n")
-		for _, line := range strings.Split(defaultsContent, "\n") {
-			if line != "" {
-				builder.WriteString("  ")
-				builder.WriteString(line)
-				builder.WriteString("\n")
-			}
-		}
-	}
-
-	// Write rules section
-	if len(rulesContent) > 0 {
-		builder.WriteString("\nrules:\n")
-		for _, ruleContent := range rulesContent {
-			// Each rule content might be a single rule or multiple rules
-			lines := strings.Split(ruleContent, "\n")
-			for _, line := range lines {
-				if line != "" {
-					builder.WriteString("  ")
-					builder.WriteString(line)
-					builder.WriteString("\n")
-				}
-			}
-		}
-	}
-
-	return []byte(builder.String()), nil
+	merged["rules"] = rules
+	return yaml.Marshal(merged)
 }
 
 // paramName extracts the parameter name relative to the base path.
@@ -554,6 +479,6 @@ func (p *ParameterStoreSource) Validate(ctx context.Context) error {
 
 // Close releases any resources.
 func (p *ParameterStoreSource) Close() error {
-	close(p.stopCh)
+	p.closeOnce.Do(func() { close(p.stopCh) })
 	return nil
 }

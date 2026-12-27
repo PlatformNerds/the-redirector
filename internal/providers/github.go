@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -27,68 +28,23 @@ func init() {
 	Registry.Register("github", NewGitHubSource)
 }
 
-// GitHubSource reads configuration from a GitHub repository.
-// It supports:
-//   - GitHub App authentication (recommended for production)
-//   - Release-based deployments (only deploy tagged releases)
-//   - Branch tracking (for staging/development)
-//   - Webhook-driven updates (real-time)
-//   - Polling fallback
+// GitHubSource reads configuration from a GitHub repository, following
+// releases, tags or a branch, or pinned to one commit.
 type GitHubSource struct {
-	// Repository settings
-	owner string
-	repo  string
-	path  string // Path to config file in repo
-
-	// Deployment settings
+	owner       string
+	repo        string
+	path        string // config file in the repository
 	strategy    DeploymentStrategy
-	environment string // maps to branch or release channel
-	tagPattern  string // glob pattern for tag matching (e.g., "v*", "config-*")
+	environment string // maps to a branch or a release channel
+	tagPattern  string // glob for tag names, e.g. "v*"
+	ref         string // fixed commit, branch, tag or release tag
 
-	// Auth
-	auth GitHubAuth
-
-	// API base URL (defaults to https://api.github.com)
+	auth    GitHubAuth
 	baseURL string
-
-	// State
-	currentRef  string // Current commit SHA or tag
-	currentETag string
-
-	// Options
 	options SourceOptions
-
-	// HTTP client
-	client *http.Client
-
-	// Webhook handling
-	webhookChan chan *config.Config
-	mu          sync.RWMutex
-	stopCh      chan struct{}
+	client  *http.Client
+	cache   configCache
 }
-
-// DeploymentStrategy defines how config changes are deployed.
-type DeploymentStrategy string
-
-const (
-	// StrategyRelease only deploys from GitHub Releases.
-	// This is the recommended production strategy.
-	// Config is deployed when a new release is published.
-	StrategyRelease DeploymentStrategy = "release"
-
-	// StrategyTag deploys from Git tags matching a pattern.
-	// Example: v1.*, config-*
-	StrategyTag DeploymentStrategy = "tag"
-
-	// StrategyBranch tracks a specific branch (e.g., main, staging).
-	// Deploys on every push to the branch.
-	// Recommended for staging/development environments.
-	StrategyBranch DeploymentStrategy = "branch"
-
-	// StrategyCommit deploys a specific commit (immutable).
-	// Useful for rollbacks or pinned deployments.
-	StrategyCommit DeploymentStrategy = "commit"
-)
 
 // GitHubAuth configures authentication to GitHub.
 type GitHubAuth interface {
@@ -128,6 +84,9 @@ type GitHubAppAuth struct {
 
 	// PrivateKey is the App's private key (PEM format)
 	PrivateKey *rsa.PrivateKey
+
+	// BaseURL is the API that issued the App (default: api.github.com)
+	BaseURL string
 
 	// Cached installation token
 	token          string
@@ -181,7 +140,11 @@ var githubAPIBaseURL = "https://api.github.com"
 
 // exchangeForInstallationToken exchanges a JWT for an installation access token.
 func (a *GitHubAppAuth) exchangeForInstallationToken(ctx context.Context, signedJWT string) (string, time.Time, error) {
-	url := fmt.Sprintf("%s/app/installations/%d/access_tokens", githubAPIBaseURL, a.InstallationID)
+	base := a.BaseURL
+	if base == "" {
+		base = githubAPIBaseURL
+	}
+	url := fmt.Sprintf("%s/app/installations/%d/access_tokens", base, a.InstallationID)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, nil)
 	if err != nil {
@@ -192,19 +155,14 @@ func (a *GitHubAppAuth) exchangeForInstallationToken(ctx context.Context, signed
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := do(newHTTPClient(30*time.Second), req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("exchanging JWT for token: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusCreated {
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			log.Debug().Err(readErr).Msg("GitHub: failed to read error response body")
-		}
-		return "", time.Time{}, fmt.Errorf("GitHub token exchange returned %d: %s", resp.StatusCode, string(body))
+		return "", time.Time{}, fmt.Errorf("GitHub token exchange: %w", statusError(req, resp.StatusCode))
 	}
 
 	var tokenResp struct {
@@ -212,7 +170,7 @@ func (a *GitHubAppAuth) exchangeForInstallationToken(ctx context.Context, signed
 		ExpiresAt time.Time `json:"expires_at"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxConfigBytes)).Decode(&tokenResp); err != nil {
 		return "", time.Time{}, fmt.Errorf("decoding token response: %w", err)
 	}
 
@@ -221,29 +179,35 @@ func (a *GitHubAppAuth) exchangeForInstallationToken(ctx context.Context, signed
 
 // GitHubSourceConfig configures the GitHub source.
 type GitHubSourceConfig struct {
-	// Repository in "owner/repo" format
-	Repository string `yaml:"repository" json:"repository"`
+	// Repository in "owner/repo" format. Owner and Repo are an alternative.
+	Repository string `yaml:"repository"`
+	Owner      string `yaml:"owner"`
+	Repo       string `yaml:"repo"`
 
-	// Path to config file in repository
-	Path string `yaml:"path" json:"path"`
+	// Path to the config file in the repository (default: config.yaml)
+	Path string `yaml:"path"`
 
-	// Strategy determines how deployments work
-	Strategy DeploymentStrategy `yaml:"strategy" json:"strategy"`
+	// Strategy selects the revision (default: release, or branch if Ref is set)
+	Strategy DeploymentStrategy `yaml:"strategy"`
 
-	// Environment maps to branch/release channel
-	// Examples: "production" -> main branch or stable releases
-	//           "staging" -> staging branch or pre-releases
-	Environment string `yaml:"environment" json:"environment"`
+	// Ref names the revision: a full SHA for the commit strategy, otherwise
+	// the branch, tag or release tag to use.
+	Ref string `yaml:"ref"`
 
-	// TagPattern for tag-based deployments (glob pattern)
-	// Example: "v*", "config-*"
-	TagPattern string `yaml:"tag_pattern" json:"tag_pattern"`
+	// Environment picks the branch or release channel when Ref is not set.
+	Environment string `yaml:"environment"`
 
-	// GitHubApp authentication settings
-	App *GitHubAppConfig `yaml:"app" json:"app"`
+	// TagPattern is a glob for the tag strategy, e.g. "v*"
+	TagPattern string `yaml:"tag_pattern"`
 
-	// WebhookSecret for validating webhook payloads
-	WebhookSecret string `yaml:"webhook_secret" json:"webhook_secret"`
+	// Token is a personal access token. App is the alternative.
+	Token string           `yaml:"token"`
+	App   *GitHubAppConfig `yaml:"app"`
+
+	// BaseURL of the API, for GitHub Enterprise Server
+	BaseURL string `yaml:"base_url"`
+
+	PollInterval time.Duration `yaml:"poll_interval"`
 }
 
 // GitHubAppConfig configures GitHub App authentication.
@@ -264,129 +228,97 @@ type GitHubAppConfig struct {
 
 // NewGitHubSource creates a new GitHub configuration source.
 func NewGitHubSource(cfg map[string]interface{}) (Source, error) {
-	repository, ok := cfg["repository"].(string)
-	if !ok || repository == "" {
-		return nil, fmt.Errorf("github source requires 'repository' (owner/repo)")
+	c := GitHubSourceConfig{
+		Path:         "config.yaml",
+		Environment:  "production",
+		BaseURL:      githubAPIBaseURL,
+		PollInterval: DefaultSourceOptions().PollInterval,
 	}
-
-	parts := strings.SplitN(repository, "/", 2)
-	if len(parts) != 2 {
+	if err := decodeConfig("github", cfg, &c); err != nil {
+		return nil, err
+	}
+	if c.Repository == "" && c.Owner != "" && c.Repo != "" {
+		c.Repository = c.Owner + "/" + c.Repo
+	}
+	if err := required("github", "repository", c.Repository); err != nil {
+		return nil, err
+	}
+	owner, repo, _ := strings.Cut(c.Repository, "/")
+	if owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return nil, fmt.Errorf("invalid repository format, expected 'owner/repo'")
 	}
-
-	path, ok := cfg["path"].(string)
-	if !ok || path == "" {
-		path = "config.yaml" // Default config path
+	if c.Strategy == "" {
+		c.Strategy = defaultStrategy(c.Ref)
+	}
+	if err := checkRevision(c.Strategy, c.Ref); err != nil {
+		return nil, fmt.Errorf("github source: %w", err)
+	}
+	if c.PollInterval <= 0 {
+		return nil, fmt.Errorf("github source: poll_interval must be positive")
 	}
 
-	strategy := StrategyRelease // Default to release-based
-	if s, ok := cfg["strategy"].(string); ok {
-		strategy = DeploymentStrategy(s)
-	}
-
-	environment := "production"
-	if e, ok := cfg["environment"].(string); ok {
-		environment = e
-	}
-
-	baseURL := "https://api.github.com"
-	if u, ok := cfg["base_url"].(string); ok && u != "" {
-		baseURL = u
-	}
-
-	tagPattern := ""
-	if tp, ok := cfg["tag_pattern"].(string); ok {
-		tagPattern = tp
-	}
-
+	options := DefaultSourceOptions()
+	options.PollInterval = c.PollInterval
 	source := &GitHubSource{
-		owner:       parts[0],
-		repo:        parts[1],
-		path:        path,
-		strategy:    strategy,
-		environment: environment,
-		tagPattern:  tagPattern,
-		baseURL:     baseURL,
-		options:     DefaultSourceOptions(),
-		client:      &http.Client{Timeout: 30 * time.Second},
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
+		owner:       owner,
+		repo:        repo,
+		path:        c.Path,
+		strategy:    c.Strategy,
+		environment: c.Environment,
+		tagPattern:  c.TagPattern,
+		ref:         c.Ref,
+		baseURL:     strings.TrimSuffix(c.BaseURL, "/"),
+		options:     options,
+		client:      newHTTPClient(30 * time.Second),
 	}
-
-	// Configure authentication
-	authType := "none"
-	if appCfg, ok := cfg["app"].(map[string]interface{}); ok {
-		auth, err := configureGitHubAppAuth(appCfg)
+	switch {
+	case c.App != nil:
+		auth, err := newGitHubAppAuth(c.App)
 		if err != nil {
 			return nil, fmt.Errorf("configuring GitHub App auth: %w", err)
 		}
+		auth.BaseURL = source.baseURL
 		source.auth = auth
-		authType = "github-app"
-	} else if token, ok := cfg["token"].(string); ok && token != "" {
-		source.auth = &GitHubPATAuth{Token: token}
-		authType = "pat"
+	case c.Token != "":
+		source.auth = &GitHubPATAuth{Token: c.Token}
 	}
-
-	log.Debug().
-		Str("owner", source.owner).
-		Str("repo", source.repo).
-		Str("path", source.path).
-		Str("strategy", string(source.strategy)).
-		Str("environment", source.environment).
-		Str("auth", authType).
-		Str("base_url", source.baseURL).
-		Msg("GitHub: source configured")
-
 	return source, nil
 }
 
-func configureGitHubAppAuth(cfg map[string]interface{}) (*GitHubAppAuth, error) {
-	appID, ok := cfg["app_id"].(int64)
-	if !ok {
-		if f, floatOk := cfg["app_id"].(float64); floatOk {
-			appID = int64(f)
-		}
+// defaultStrategy follows releases, unless the config names a ref.
+func defaultStrategy(ref string) DeploymentStrategy {
+	switch {
+	case ref == "":
+		return StrategyRelease
+	case fullSHA.MatchString(ref):
+		return StrategyCommit
+	default:
+		return StrategyBranch
 	}
-	if appID == 0 {
+}
+
+func newGitHubAppAuth(c *GitHubAppConfig) (*GitHubAppAuth, error) {
+	if c.AppID == 0 {
 		return nil, fmt.Errorf("app_id is required")
 	}
-
-	installationID, ok := cfg["installation_id"].(int64)
-	if !ok {
-		if f, ok := cfg["installation_id"].(float64); ok {
-			installationID = int64(f)
-		}
-	}
-	if installationID == 0 {
+	if c.InstallationID == 0 {
 		return nil, fmt.Errorf("installation_id is required")
 	}
-
-	// Load private key from file path or inline PEM string
-	var pemData []byte
-	if keyPath, ok := cfg["private_key_path"].(string); ok && keyPath != "" {
-		data, err := os.ReadFile(keyPath)
-		if err != nil {
+	pemData := []byte(c.PrivateKey)
+	if c.PrivateKeyPath != "" {
+		var err error
+		if pemData, err = os.ReadFile(c.PrivateKeyPath); err != nil {
 			return nil, fmt.Errorf("reading private key file: %w", err)
 		}
-		pemData = data
-	} else if keyStr, ok := cfg["private_key"].(string); ok && keyStr != "" {
-		pemData = []byte(keyStr)
 	}
-
-	var privateKey *rsa.PrivateKey
-	if len(pemData) > 0 {
-		key, err := parseRSAPrivateKey(pemData)
-		if err != nil {
-			return nil, fmt.Errorf("parsing private key: %w", err)
-		}
-		privateKey = key
+	if len(pemData) == 0 {
+		return nil, fmt.Errorf("private_key or private_key_path is required")
 	}
-
-	return &GitHubAppAuth{
-		AppID:          appID,
-		InstallationID: installationID,
-		PrivateKey:     privateKey,
-	}, nil
+	key, err := parseRSAPrivateKey(pemData)
+	if err != nil {
+		return nil, fmt.Errorf("parsing private key: %w", err)
+	}
+	return &GitHubAppAuth{AppID: c.AppID, InstallationID: c.InstallationID, PrivateKey: key}, nil
 }
 
 // parseRSAPrivateKey parses a PEM-encoded RSA private key.
@@ -423,276 +355,125 @@ func (g *GitHubSource) Name() string {
 
 // Fetch retrieves the configuration from GitHub.
 func (g *GitHubSource) Fetch(ctx context.Context) (*config.Config, error) {
-	var ref string
-	var err error
-
-	log.Debug().
-		Str("owner", g.owner).
-		Str("repo", g.repo).
-		Str("path", g.path).
-		Str("strategy", string(g.strategy)).
-		Str("environment", g.environment).
-		Msg("GitHub: starting fetch")
-
-	switch g.strategy {
-	case StrategyRelease:
-		ref, err = g.getLatestRelease(ctx)
-	case StrategyTag:
-		ref, err = g.getLatestTag(ctx)
-	case StrategyBranch:
-		ref, err = g.getBranchRef(ctx)
-	case StrategyCommit:
-		ref = g.currentRef // Use pinned commit
-	default:
-		return nil, fmt.Errorf("unknown deployment strategy: %s", g.strategy)
-	}
-
+	ref, err := g.resolveRef(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("getting ref: %w", err)
+		return nil, fmt.Errorf("resolving %s: %w", g.strategy, err)
+	}
+	// Without a ref, GitHub would serve the default branch.
+	if ref == "" {
+		return nil, fmt.Errorf("resolving %s: GitHub returned no revision", g.strategy)
 	}
 
-	log.Debug().Str("ref", ref).Msg("GitHub: resolved ref")
-
-	// Fetch config file content
-	content, err := g.getFileContent(ctx, ref)
+	file := (&url.URL{Path: strings.TrimPrefix(g.path, "/")}).EscapedPath()
+	req, err := g.newRequest(ctx, "/contents/"+file+"?ref="+url.QueryEscape(ref))
 	if err != nil {
-		return nil, fmt.Errorf("fetching config: %w", err)
+		return nil, err
 	}
-
-	log.Debug().Int("bytes", len(content)).Msg("GitHub: fetched file content")
-
-	// Parse configuration
-	cfg, err := config.ParseBytes(content)
+	req.Header.Set("Accept", "application/vnd.github.raw")
+	cfg, err := g.cache.fetch(g.client, req)
 	if err != nil {
-		log.Debug().Str("content_preview", string(content[:min(len(content), 200)])).Msg("GitHub: content that failed to parse")
-		return nil, fmt.Errorf("parsing config: %w", err)
+		return nil, fmt.Errorf("fetching %s at %s: %w", g.path, ref, err)
 	}
-
-	// Update current ref
-	g.mu.Lock()
-	g.currentRef = ref
-	g.mu.Unlock()
-
-	log.Debug().Str("ref", ref).Int("rules", len(cfg.Rules)).Msg("GitHub: fetch complete")
-
+	log.Debug().Str("repository", g.owner+"/"+g.repo).Str("ref", ref).Int("rules", len(cfg.Rules)).Msg("GitHub: fetch complete")
 	return cfg, nil
 }
 
-// getLatestRelease finds the latest release for the environment.
-func (g *GitHubSource) getLatestRelease(ctx context.Context) (string, error) {
-	// GET /repos/{owner}/{repo}/releases
-	// Filter by:
-	//   - production: latest non-prerelease
-	//   - staging: latest prerelease OR latest overall
-	//   - specific: match release name pattern
-
-	url := fmt.Sprintf("%s/repos/%s/%s/releases", g.baseURL, g.owner, g.repo)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return "", err
+// resolveRef returns the revision to deploy.
+func (g *GitHubSource) resolveRef(ctx context.Context) (string, error) {
+	if g.ref != "" && g.strategy != StrategyBranch {
+		return g.ref, checkRevision(g.strategy, g.ref)
 	}
-
-	if err = g.addAuthHeader(ctx, req); err != nil {
-		return "", err
+	switch g.strategy {
+	case StrategyRelease:
+		return g.latestRelease(ctx)
+	case StrategyTag:
+		return g.latestTag(ctx)
+	case StrategyBranch:
+		return g.branchHead(ctx)
+	default:
+		return "", checkRevision(g.strategy, g.ref)
 	}
+}
 
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitHub API returned %d", resp.StatusCode)
-	}
-
+// latestRelease returns the tag of the newest release for the environment:
+// stable releases for production, prereleases for staging, otherwise any.
+func (g *GitHubSource) latestRelease(ctx context.Context) (string, error) {
 	var releases []struct {
 		TagName    string `json:"tag_name"`
 		Prerelease bool   `json:"prerelease"`
 		Draft      bool   `json:"draft"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return "", fmt.Errorf("decoding releases: %w", err)
+	if err := g.get(ctx, "/releases?per_page=100", &releases); err != nil {
+		return "", err
 	}
-
-	for _, release := range releases {
-		if release.Draft {
+	for _, r := range releases {
+		if r.Draft || (g.environment == "production" && r.Prerelease) || (g.environment == "staging" && !r.Prerelease) {
 			continue
 		}
-
-		// Production: skip prereleases
-		if g.environment == "production" && release.Prerelease {
-			continue
-		}
-
-		// Staging: prefer prereleases
-		if g.environment == "staging" && !release.Prerelease {
-			continue
-		}
-
-		return release.TagName, nil
+		return r.TagName, nil
 	}
-
 	return "", fmt.Errorf("no suitable release found for environment %s", g.environment)
 }
 
-// getLatestTag finds the latest tag matching the pattern.
-func (g *GitHubSource) getLatestTag(ctx context.Context) (string, error) {
-	// GET /repos/{owner}/{repo}/tags
-	// Filter by tag pattern
-
-	url := fmt.Sprintf("%s/repos/%s/%s/tags", g.baseURL, g.owner, g.repo)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return "", err
-	}
-
-	if err = g.addAuthHeader(ctx, req); err != nil {
-		return "", err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
+// latestTag returns the first matching tag in the order GitHub lists them,
+// which is by name, not by date.
+func (g *GitHubSource) latestTag(ctx context.Context) (string, error) {
 	var tags []struct {
-		Name   string `json:"name"`
-		Commit struct {
-			SHA string `json:"sha"`
-		} `json:"commit"`
+		Name string `json:"name"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
-		return "", fmt.Errorf("decoding tags: %w", err)
+	if err := g.get(ctx, "/tags?per_page=100", &tags); err != nil {
+		return "", err
 	}
-
-	if len(tags) == 0 {
-		return "", fmt.Errorf("no tags found")
-	}
-
-	// Filter by tag pattern if configured
-	if g.tagPattern != "" {
-		for _, tag := range tags {
-			if matched, _ := path.Match(g.tagPattern, tag.Name); matched {
-				return tag.Name, nil
-			}
+	for _, tag := range tags {
+		if matchesTag(g.tagPattern, tag.Name) {
+			return tag.Name, nil
 		}
-		return "", fmt.Errorf("no tags matching pattern %q found", g.tagPattern)
 	}
-
-	// Return the latest tag (GitHub returns sorted by date)
-	return tags[0].Name, nil
+	return "", fmt.Errorf("no tags matching pattern %q found", g.tagPattern)
 }
 
-// getBranchRef gets the current commit SHA for a branch.
-func (g *GitHubSource) getBranchRef(ctx context.Context) (string, error) {
-	branch := g.environmentToBranch()
-
-	url := fmt.Sprintf("%s/repos/%s/%s/branches/%s",
-		g.baseURL, g.owner, g.repo, branch)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return "", err
+func matchesTag(pattern, tag string) bool {
+	if pattern == "" {
+		return true
 	}
+	ok, err := path.Match(pattern, tag)
+	return ok && err == nil
+}
 
-	if err = g.addAuthHeader(ctx, req); err != nil {
-		return "", err
+// branchHead returns the commit a branch points to, so that the file is read
+// from a fixed revision.
+func (g *GitHubSource) branchHead(ctx context.Context) (string, error) {
+	branch := g.ref
+	if branch == "" {
+		branch = branchFor(g.environment)
 	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var branchInfo struct {
+	var info struct {
 		Commit struct {
 			SHA string `json:"sha"`
 		} `json:"commit"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&branchInfo); err != nil {
-		return "", fmt.Errorf("decoding branch: %w", err)
+	if err := g.get(ctx, "/branches/"+url.PathEscape(branch), &info); err != nil {
+		return "", err
 	}
-
-	return branchInfo.Commit.SHA, nil
+	return info.Commit.SHA, nil
 }
 
-// environmentToBranch maps environment names to branches.
-func (g *GitHubSource) environmentToBranch() string {
-	switch g.environment {
-	case "production":
-		return "main"
-	case "staging":
-		return "staging"
-	case "development":
-		return "develop"
-	default:
-		return g.environment // Use as-is if not a known environment
+// newRequest prepares a request for a path below the repository.
+func (g *GitHubSource) newRequest(ctx context.Context, path string) (*http.Request, error) {
+	u := fmt.Sprintf("%s/repos/%s/%s%s", g.baseURL, url.PathEscape(g.owner), url.PathEscape(g.repo), path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
 	}
+	return req, g.addAuthHeader(ctx, req)
 }
 
-// getFileContent fetches the config file at a specific ref.
-func (g *GitHubSource) getFileContent(ctx context.Context, ref string) ([]byte, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/contents/%s?ref=%s",
-		g.baseURL, g.owner, g.repo, g.path, ref)
-
-	log.Debug().Str("url", url).Str("ref", ref).Msg("GitHub: fetching file content")
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+func (g *GitHubSource) get(ctx context.Context, path string, out any) error {
+	req, err := g.newRequest(ctx, path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	// Request raw content
-	req.Header.Set("Accept", "application/vnd.github.raw")
-
-	if err = g.addAuthHeader(ctx, req); err != nil {
-		return nil, err
-	}
-
-	// Use ETag for caching
-	g.mu.RLock()
-	if g.currentETag != "" {
-		req.Header.Set("If-None-Match", g.currentETag)
-	}
-	g.mu.RUnlock()
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	// Not modified
-	if resp.StatusCode == http.StatusNotModified {
-		return nil, fmt.Errorf("config not modified")
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitHub API returned %d", resp.StatusCode)
-	}
-
-	// Update ETag
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		g.mu.Lock()
-		g.currentETag = etag
-		g.mu.Unlock()
-	}
-
-	// Read content
-	content, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading response body: %w", err)
-	}
-
-	return content, nil
+	return getJSON(g.client, req, out)
 }
 
 // addAuthHeader adds authentication to the request.
@@ -715,210 +496,22 @@ func (g *GitHubSource) addAuthHeader(ctx context.Context, req *http.Request) err
 	return nil
 }
 
-// Watch returns a channel for config updates.
-// Supports both webhook-driven and polling-based updates.
+// Watch polls the repository for changes.
 func (g *GitHubSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
-	updates := make(chan *config.Config, 1)
-
-	go func() {
-		defer close(updates)
-
-		// Poll for changes as fallback
-		ticker := time.NewTicker(g.options.PollInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-g.stopCh:
-				return
-
-			// Webhook-triggered update
-			case cfg := <-g.webhookChan:
-				updates <- cfg
-
-			// Polling fallback
-			case <-ticker.C:
-				cfg, err := g.Fetch(ctx)
-				if err == nil {
-					updates <- cfg
-				}
-			}
-		}
-	}()
-
-	return updates, nil
+	return pollForChanges(ctx, "github", g.options.PollInterval, g.Fetch), nil
 }
 
-// HandleWebhook processes incoming GitHub webhook events.
-// This should be called by the webhook HTTP handler.
-func (g *GitHubSource) HandleWebhook(ctx context.Context, event string, payload []byte) error {
-	switch event {
-	case "release":
-		if g.strategy == StrategyRelease {
-			return g.handleReleaseEvent(ctx, payload)
-		}
-	case "push":
-		if g.strategy == StrategyBranch {
-			return g.handlePushEvent(ctx, payload)
-		}
-	case "create":
-		if g.strategy == StrategyTag {
-			return g.handleTagEvent(ctx, payload)
-		}
-	}
-
-	return nil // Ignore irrelevant events
-}
-
-func (g *GitHubSource) handleReleaseEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		Action  string `json:"action"`
-		Release struct {
-			TagName    string `json:"tag_name"`
-			Prerelease bool   `json:"prerelease"`
-			Draft      bool   `json:"draft"`
-		} `json:"release"`
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	// Only process published releases
-	if event.Action != "published" {
-		return nil
-	}
-
-	// Skip drafts
-	if event.Release.Draft {
-		return nil
-	}
-
-	// Check environment match
-	if g.environment == "production" && event.Release.Prerelease {
-		return nil
-	}
-
-	// Fetch and push new config
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-		// Channel full, skip
-	}
-
-	return nil
-}
-
-func (g *GitHubSource) handlePushEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		Ref string `json:"ref"`
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	expectedRef := "refs/heads/" + g.environmentToBranch()
-	if event.Ref != expectedRef {
-		return nil // Not our branch
-	}
-
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-	}
-
-	return nil
-}
-
-func (g *GitHubSource) handleTagEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		RefType string `json:"ref_type"`
-		Ref     string `json:"ref"`
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	if event.RefType != "tag" {
-		return nil
-	}
-
-	// Skip tags that don't match the configured pattern
-	if g.tagPattern != "" {
-		if matched, _ := path.Match(g.tagPattern, event.Ref); !matched {
-			return nil
-		}
-	}
-
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-	}
-
-	return nil
-}
-
-// SupportsWatch returns true - GitHub supports webhooks.
+// SupportsWatch returns true.
 func (g *GitHubSource) SupportsWatch() bool {
 	return true
 }
 
 // Validate checks GitHub API access.
 func (g *GitHubSource) Validate(ctx context.Context) error {
-	// Try to access the repository
-	url := fmt.Sprintf("%s/repos/%s/%s", g.baseURL, g.owner, g.repo)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return err
-	}
-
-	if err = g.addAuthHeader(ctx, req); err != nil {
-		return err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("accessing GitHub: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("repository %s/%s not found or not accessible", g.owner, g.repo)
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("authentication failed - check GitHub App credentials")
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned %d", resp.StatusCode)
-	}
-
-	return nil
+	return g.get(ctx, "", nil)
 }
 
 // Close releases resources.
 func (g *GitHubSource) Close() error {
-	close(g.stopCh)
 	return nil
 }

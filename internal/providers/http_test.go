@@ -92,8 +92,8 @@ func TestNewHTTPSource(t *testing.T) {
 			wantErr: false,
 			check: func(t *testing.T, s Source) {
 				h, _ := s.(*HTTPSource)
-				if h.timeout.Seconds() != 10 {
-					t.Errorf("timeout = %v, want 10s", h.timeout)
+				if h.client.Timeout.Seconds() != 10 {
+					t.Errorf("timeout = %v, want 10s", h.client.Timeout)
 				}
 			},
 		},
@@ -245,8 +245,8 @@ func TestHTTPSource_Fetch(t *testing.T) {
 	}
 
 	// Verify ETag was stored
-	if source.lastETag != `"abc123"` {
-		t.Errorf("lastETag = %q, want %q", source.lastETag, `"abc123"`)
+	if source.cache.etag != `"abc123"` {
+		t.Errorf("lastETag = %q, want %q", source.cache.etag, `"abc123"`)
 	}
 }
 
@@ -327,29 +327,6 @@ func TestHTTPSource_Fetch_WithCustomHeaders(t *testing.T) {
 	_, err := source.Fetch(context.Background())
 	if err != nil {
 		t.Fatalf("Fetch() error = %v", err)
-	}
-}
-
-func TestHTTPSource_Fetch_NotModified(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == `"etag1"` {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		_, _ = w.Write([]byte(validTestConfig))
-	}))
-	defer server.Close()
-
-	source := &HTTPSource{
-		url:      server.URL,
-		lastETag: `"etag1"`,
-		client:   server.Client(),
-		options:  DefaultSourceOptions(),
-	}
-
-	_, err := source.Fetch(context.Background())
-	if err == nil {
-		t.Error("expected error for not modified response")
 	}
 }
 

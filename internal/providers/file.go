@@ -17,7 +17,7 @@ func init() {
 }
 
 // FileSource reads configuration from local files.
-// Supports YAML, JSON, and TOML formats (detected by extension).
+// The file is local and trusted, so ${VAR} is expanded in it.
 type FileSource struct {
 	path    string
 	options SourceOptions
@@ -30,40 +30,29 @@ type FileSource struct {
 
 // FileSourceConfig configures the file source.
 type FileSourceConfig struct {
-	// Path is the path to the configuration file.
-	Path string `yaml:"path" json:"path"`
-
-	// Watch enables file system watching for changes.
-	Watch bool `yaml:"watch" json:"watch"`
-
-	// Options contains common source options.
-	Options SourceOptions `yaml:"options" json:"options"`
+	Path         string        `yaml:"path"`
+	PollInterval time.Duration `yaml:"poll_interval"`
 }
 
 // NewFileSource creates a new file-based configuration source.
 func NewFileSource(cfg map[string]interface{}) (Source, error) {
-	path, ok := cfg["path"].(string)
-	if !ok || path == "" {
-		return nil, fmt.Errorf("file source requires 'path' configuration")
+	options := DefaultSourceOptions()
+	c := FileSourceConfig{PollInterval: options.PollInterval}
+	if err := decodeConfig("file", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	// Resolve to absolute path
-	absPath, err := filepath.Abs(path)
+	if err := required("file", "path", c.Path); err != nil {
+		return nil, err
+	}
+	if c.PollInterval <= 0 {
+		return nil, fmt.Errorf("file source: poll_interval must be positive")
+	}
+	absPath, err := filepath.Abs(c.Path)
 	if err != nil {
 		return nil, fmt.Errorf("resolving path: %w", err)
 	}
-
-	options := DefaultSourceOptions()
-	if pollInterval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(pollInterval); err == nil {
-			options.PollInterval = d
-		}
-	}
-
-	return &FileSource{
-		path:    absPath,
-		options: options,
-	}, nil
+	options.PollInterval = c.PollInterval
+	return &FileSource{path: absPath, options: options}, nil
 }
 
 // Name returns the source type identifier.
@@ -89,7 +78,6 @@ func (f *FileSource) Fetch(ctx context.Context) (*config.Config, error) {
 }
 
 // Watch returns a channel that emits configs when the file changes.
-// Note: For production use, consider using fsnotify for efficient watching.
 func (f *FileSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 	updates := make(chan *config.Config, 1)
 	f.watcher = make(chan struct{})

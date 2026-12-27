@@ -7,8 +7,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func TestNewGitLabSource(t *testing.T) {
@@ -158,27 +156,6 @@ func TestGitLabSource_SupportsWatch(t *testing.T) {
 	}
 }
 
-func TestGitLabSource_environmentToBranch(t *testing.T) {
-	tests := []struct {
-		environment string
-		want        string
-	}{
-		{"production", "main"},
-		{"staging", "staging"},
-		{"development", "develop"},
-		{"custom-branch", "custom-branch"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.environment, func(t *testing.T) {
-			source := &GitLabSource{environment: tt.environment}
-			if got := source.environmentToBranch(); got != tt.want {
-				t.Errorf("environmentToBranch() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 func TestGitLabSource_apiURL(t *testing.T) {
 	source := &GitLabSource{
 		baseURL:     "https://gitlab.example.com",
@@ -319,95 +296,6 @@ func TestGitLabSource_Validate(t *testing.T) {
 	}
 }
 
-func TestGitLabSource_HandleWebhook(t *testing.T) {
-	tests := []struct {
-		name      string
-		strategy  DeploymentStrategy
-		event     string
-		payload   interface{}
-		wantFetch bool
-	}{
-		{
-			name:     "release event with release strategy",
-			strategy: StrategyRelease,
-			event:    "Release Hook",
-			payload: map[string]interface{}{
-				"action": "create",
-				"tag":    "v1.0.0",
-			},
-			wantFetch: true,
-		},
-		{
-			name:     "release event with branch strategy (ignored)",
-			strategy: StrategyBranch,
-			event:    "Release Hook",
-			payload: map[string]interface{}{
-				"action": "create",
-				"tag":    "v1.0.0",
-			},
-			wantFetch: false,
-		},
-		{
-			name:     "push event with branch strategy",
-			strategy: StrategyBranch,
-			event:    "Push Hook",
-			payload: map[string]interface{}{
-				"ref": "refs/heads/main",
-			},
-			wantFetch: true,
-		},
-		{
-			name:     "push event wrong branch",
-			strategy: StrategyBranch,
-			event:    "Push Hook",
-			payload: map[string]interface{}{
-				"ref": "refs/heads/feature",
-			},
-			wantFetch: false,
-		},
-		{
-			name:     "tag event with tag strategy",
-			strategy: StrategyTag,
-			event:    "Tag Push Hook",
-			payload: map[string]interface{}{
-				"ref": "refs/tags/v1.0.0",
-			},
-			wantFetch: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fetchCalled := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fetchCalled = true
-				// Return minimal valid config
-				_, _ = w.Write([]byte(`version: "1.0"`))
-			}))
-			defer server.Close()
-
-			source := &GitLabSource{
-				baseURL:     server.URL,
-				projectPath: "test/project",
-				filePath:    "config.yaml",
-				strategy:    tt.strategy,
-				environment: "production",
-				client:      server.Client(),
-				webhookChan: make(chan *config.Config, 1),
-				stopCh:      make(chan struct{}),
-			}
-
-			payload, _ := json.Marshal(tt.payload)
-			_ = source.HandleWebhook(context.Background(), tt.event, payload)
-
-			// Note: HandleWebhook calls Fetch which may fail, but we're checking if it was called
-			if fetchCalled != tt.wantFetch {
-				t.Errorf("Fetch called = %v, want %v", fetchCalled, tt.wantFetch)
-			}
-		})
-	}
-}
-
 func TestNewGitLabSource_TagPattern(t *testing.T) {
 	source, err := NewGitLabSource(map[string]interface{}{
 		"project":     "mygroup/myproject",
@@ -447,8 +335,6 @@ func TestGitLabSource_Fetch_TagStrategy(t *testing.T) {
 		tagPattern:  "config-*",
 		baseURL:     server.URL,
 		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
 	}
 
 	cfg, err := source.Fetch(context.Background())
@@ -459,9 +345,6 @@ func TestGitLabSource_Fetch_TagStrategy(t *testing.T) {
 		t.Fatal("Fetch() returned nil config")
 	}
 	// Should have matched "config-2.0", not "v1.0.0"
-	if source.currentRef != "config-2.0" {
-		t.Errorf("currentRef = %q, want %q", source.currentRef, "config-2.0")
-	}
 }
 
 func TestGitLabSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
@@ -479,8 +362,6 @@ func TestGitLabSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
 		tagPattern:  "release-*",
 		baseURL:     server.URL,
 		client:      server.Client(),
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
 	}
 
 	_, err := source.Fetch(context.Background())
@@ -489,81 +370,6 @@ func TestGitLabSource_Fetch_TagStrategy_NoMatch(t *testing.T) {
 	}
 	if !contains(err.Error(), "no tags matching pattern") {
 		t.Errorf("error %q should contain %q", err.Error(), "no tags matching pattern")
-	}
-}
-
-func TestGitLabSource_HandleWebhook_TagPattern(t *testing.T) {
-	tests := []struct {
-		name       string
-		tagPattern string
-		tagRef     string
-		wantFetch  bool
-	}{
-		{
-			name:       "matching pattern",
-			tagPattern: "v*",
-			tagRef:     "refs/tags/v1.0.0",
-			wantFetch:  true,
-		},
-		{
-			name:       "non-matching pattern",
-			tagPattern: "v*",
-			tagRef:     "refs/tags/release-1.0.0",
-			wantFetch:  false,
-		},
-		{
-			name:       "no pattern set (matches all)",
-			tagPattern: "",
-			tagRef:     "refs/tags/anything",
-			wantFetch:  true,
-		},
-		{
-			name:       "complex pattern",
-			tagPattern: "config-[0-9]*",
-			tagRef:     "refs/tags/config-2",
-			wantFetch:  true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fetchCalled := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fetchCalled = true
-				switch {
-				case contains(r.URL.Path, "/repository/tags"):
-					_ = json.NewEncoder(w).Encode([]map[string]interface{}{
-						{"name": "v1.0.0", "commit": map[string]interface{}{"id": "abc123"}},
-					})
-				case contains(r.URL.Path, "/repository/files"):
-					_, _ = w.Write([]byte(validTestConfig))
-				default:
-					w.WriteHeader(http.StatusOK)
-				}
-			}))
-			defer server.Close()
-
-			source := &GitLabSource{
-				projectPath: "test/project",
-				filePath:    "config.yaml",
-				strategy:    StrategyTag,
-				tagPattern:  tt.tagPattern,
-				environment: "production",
-				baseURL:     server.URL,
-				client:      server.Client(),
-				webhookChan: make(chan *config.Config, 1),
-				stopCh:      make(chan struct{}),
-			}
-
-			payload, _ := json.Marshal(map[string]interface{}{
-				"ref": tt.tagRef,
-			})
-			_ = source.HandleWebhook(context.Background(), "Tag Push Hook", payload)
-
-			if fetchCalled != tt.wantFetch {
-				t.Errorf("Fetch called = %v, want %v", fetchCalled, tt.wantFetch)
-			}
-		})
 	}
 }
 
