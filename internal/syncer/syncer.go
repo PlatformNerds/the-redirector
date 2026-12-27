@@ -221,7 +221,7 @@ func (s *Syncer) writeOutput(data []byte) (err error) {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name()) // fails after the rename
+	defer func() { _ = os.Remove(tmp.Name()) }() // fails after the rename
 	defer tmp.Close()
 	if _, err := tmp.Write(data); err != nil {
 		return err

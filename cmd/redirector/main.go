@@ -91,7 +91,7 @@ func triggerReload(args []string, out io.Writer) error {
 		*apiKey = os.Getenv("REDIRECTOR_API_KEY")
 	}
 
-	req, err := http.NewRequest(http.MethodPost, strings.TrimSuffix(*url, "/")+"/api/v1/reload", nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, strings.TrimSuffix(*url, "/")+"/api/v1/reload", nil)
 	if err != nil {
 		return err
 	}
@@ -115,7 +115,7 @@ func triggerReload(args []string, out io.Writer) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("reload failed (HTTP %d): %q", resp.StatusCode, body)
 	}
-	fmt.Fprintf(out, "Reloaded: %s\n", strings.TrimSpace(string(body)))
+	_, _ = fmt.Fprintf(out, "Reloaded: %s\n", strings.TrimSpace(string(body)))
 	return nil
 }
 
@@ -154,7 +154,7 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer closeLog()
+	defer func() { _ = closeLog() }()
 	log.Info().Str("version", version).Str("config", *configPath).Bool("watch", *watchConfig).
 		Int("rules", len(cfg.Rules)).Msg("Starting The Redirector")
 

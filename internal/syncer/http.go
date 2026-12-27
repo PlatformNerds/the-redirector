@@ -53,7 +53,7 @@ func (s *Syncer) listen() (*listeners, error) {
 }
 
 func (l *listeners) start(name, addr string, handler http.Handler) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("%s listener: %w", name, err)
 	}

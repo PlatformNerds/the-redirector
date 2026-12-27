@@ -360,7 +360,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 	errChan := make(chan error, len(listeners))
 	for _, l := range listeners {
-		ln, err := net.Listen("tcp", l.addr)
+		ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", l.addr)
 		if err != nil {
 			return fmt.Errorf("%s server: %w", l.name, err)
 		}

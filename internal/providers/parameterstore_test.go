@@ -1,10 +1,12 @@
 package providers
 
 import (
-	"github.com/PlatformNerds/the-redirector/internal/config"
+	"testing"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm/types"
-	"testing"
+
+	"github.com/PlatformNerds/the-redirector/internal/config"
 )
 
 func TestNewParameterStoreSourceFromMap(t *testing.T) {

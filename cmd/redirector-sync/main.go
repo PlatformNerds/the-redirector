@@ -79,7 +79,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer closeLog()
+	defer func() { _ = closeLog() }()
 
 	s, err := syncer.New(cfg, metrics.NewSyncerMetrics())
 	if err != nil {

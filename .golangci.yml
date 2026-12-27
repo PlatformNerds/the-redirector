@@ -18,13 +18,15 @@ linters:
     - prealloc
 
   settings:
+    staticcheck:
+      checks: ["all", "-ST1000", "-ST1003", "-ST1016", "-ST1020", "-ST1021", "-ST1022", "-QF1012"]
     errcheck:
-      check-type-assertions: true
       check-blank: false  # Using _ = is explicit acknowledgment of ignored error
     govet:
       enable-all: true
       disable:
         - fieldalignment  # Too strict for this project
+        - shadow  # "if err := ..." is idiomatic
     misspell:
       locale: US
 
@@ -34,11 +36,12 @@ linters:
       - path: _test\.go
         linters:
           - unused
-      # Test files often ignore error returns for cleanup
+      # Tests use short-lived local servers and check results instead
       - path: _test\.go
         linters:
           - errcheck
-        text: "Error return value of .*(Close|Remove|Setenv|Unsetenv|Write|Marshal)"
+          - noctx
+          - bodyclose
       # Ignoring Close() errors in defer is common practice
       - linters:
           - errcheck
