@@ -2,7 +2,13 @@
 
 Complete reference for all configuration options in The Redirector, redirector-sync, and redirector-tui.
 
-All YAML values support environment variable expansion using `${VAR}` or `${VAR:-default}` syntax.
+Unknown keys are errors, so that a typo cannot silently switch off a setting.
+
+**Environment variables.** Values in local files can contain `${VAR}`, which is an
+error if `VAR` is not set, or `${VAR:-default}`. A `$` without braces is ordinary
+text, so regex captures such as `$1` stay as they are. Content that is fetched
+from a remote source or pushed is never expanded. `expand_env: false` at the top of
+a file switches expansion off for it.
 
 ---
 
@@ -19,8 +25,15 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Auth | object | `auth` | disabled | Management API authentication |
 | Tracing | object | `tracing` | disabled | OpenTelemetry tracing |
 | RateLimit | object | `rate_limit` | disabled | Rate limiting |
-| Rules | array | `rules` | `[]` | Redirect/response rules |
-| RulesInclude | array | `rules_include` | `[]` | External rule files to include (CSV or YAML) |
+| Logging | object | `logging` | JSON to stderr | Log level, format and file |
+| Rules | array | `rules` | **(required)** | Redirect/response rules; `[]` to start without any |
+| RulesInclude | array | `rules_include` | `[]` | CSV or YAML rule files, relative to this file and inside its directory |
+| ExpandEnv | bool | `expand_env` | `true` | Expand `${VAR}` in this file |
+
+If `-config` names a directory, all YAML files in it and its subdirectories are
+merged in alphabetical order, except hidden ones. Links are followed, also to
+directories, and a file that can be reached in two ways counts once. Rules are combined. Any other
+section may only be in one file, unless the values are the same.
 
 ---
 
@@ -29,11 +42,28 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
 | Port | int | `port` | `8080` | Main redirect server port |
+| ManagementAddress | string | `management_address` | `127.0.0.1` | IP address of the management API. Others than loopback need `auth` |
 | ManagementPort | int | `management_port` | `8081` | Management API port |
-| ReadTimeout | string | `read_timeout` | `""` | HTTP read timeout (e.g., `"5s"`) |
-| WriteTimeout | string | `write_timeout` | `""` | HTTP write timeout (e.g., `"5s"`) |
-| IdleTimeout | string | `idle_timeout` | `""` | HTTP idle timeout (e.g., `"120s"`) |
-| MaxConnections | int | `max_connections` | `0` | Max concurrent connections (0 = unlimited) |
+| InsecureManagement | bool | `insecure_management` | `false` | Allow another address without `auth`. Anybody who can connect can then read all rules, reload and control statistics |
+| HealthAddress | string | `health_address` | `""` (off) | `host:port` that serves only `/health` and `/ready`, e.g. `":8082"` |
+| EnablePprof | bool | `enable_pprof` | `false` | Profiles and `/debug/vars` on the management API |
+| TrustedProxies | array | `trusted_proxies` | `[]` | Addresses or CIDR ranges whose `X-Forwarded-For` is believed |
+| ReadTimeout | duration | `read_timeout` | `5s` | Time to read a request |
+| WriteTimeout | duration | `write_timeout` | `5s` | Time to write a response |
+| IdleTimeout | duration | `idle_timeout` | `120s` | Time an idle connection is kept |
+| MaxConnections | int | `max_connections` | `0` | Concurrent connections (0 = the server library's limit of 262144) |
+| MaxConnectionsPerIP | int | `max_connections_per_ip` | `1000`, or no limit with `trusted_proxies` | Concurrent connections from one address; more get a 429 (0 = no limit) |
+| RequireRules | bool | `require_rules` | `false` | `/ready` answers 503 while there are no rules. Useful if they are pushed |
+| DrainDelay | duration | `drain_delay` | `5s` | How long `/ready` answers 503 before connections are closed on shutdown |
+
+The client's address is used for rate limits and statistics. Without `trusted_proxies`
+it is the address of the connection. Otherwise it is the last entry of
+`X-Forwarded-For` that is not a trusted proxy. `auth.allow_ips` always uses the address
+of the connection.
+
+`trusted_proxies`, `insecure_management` and `require_rules` take effect with a reload,
+the other settings after a restart. That includes the default of
+`max_connections_per_ip`, if the first proxy is added.
 
 ---
 
@@ -43,7 +73,7 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 |-------|------|----------|---------|-------------|
 | StatusCode | int | `status_code` | `301` | Default HTTP status code for redirects |
 | PreserveQuery | bool | `preserve_query` | `false` | Forward query string by default |
-| Headers | map | `headers` | `null` | Default response headers added to every response |
+| Headers | map | `headers` | `null` | Response headers for all rules. A header of the rule wins |
 
 ---
 
@@ -64,7 +94,8 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Enabled | bool | `enabled` | `false` | Enable management API authentication |
 | APIKeys | array | `api_keys` | `[]` | API key entries |
 | JWT | object | `jwt` | `null` | JWT authentication config |
-| AllowIPs | array | `allow_ips` | `[]` | IP allowlist (bypass auth) |
+| AllowIPs | array | `allow_ips` | `[]` | Addresses or CIDR ranges with all permissions, without credentials. The address of the connection counts, never `X-Forwarded-For`, so listing a proxy gives full access to everybody behind it |
+| PublicMetrics | bool | `public_metrics` | `false` | Serve `/metrics` without credentials |
 
 #### API Keys (`auth.api_keys[]`)
 
@@ -74,7 +105,9 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Key | string | `key` | `""` | The API key value (use `${ENV_VAR}`) |
 | Permissions | array | `permissions` | `[]` | Granted permissions |
 
-**Available permissions:** `read`, `write`, `reload`, `admin`, `stats:read`, `stats:write`
+**Available permissions:** `read`, `write`, `reload`, `stats:read`, `stats:write`, and
+`admin` for everything. [MANAGEMENT_API.md](MANAGEMENT_API.md) says what each
+request needs. A key without permissions cannot do anything.
 
 #### JWT (`auth.jwt`)
 
@@ -83,8 +116,11 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Enabled | bool | `enabled` | `false` | Enable JWT authentication |
 | Secret | string | `secret` | `""` | HMAC secret (use `${ENV_VAR}`) |
 | PublicKey | string | `public_key` | `""` | RSA/ECDSA public key (PEM-encoded) |
-| Issuer | string | `issuer` | `""` | Expected `iss` claim |
-| Audience | string | `audience` | `""` | Expected `aud` claim |
+| Issuer | string | `issuer` | `""` | Expected `iss` claim. Not checked if empty |
+| Audience | string | `audience` | `""` | Expected `aud` claim. Not checked if empty |
+
+Tokens need an `exp` claim. Set `issuer` and `audience` if the key also signs
+tokens for other services.
 
 ---
 
@@ -97,7 +133,7 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | ServiceName | string | `service_name` | `"the-redirector"` | Service name in traces |
 | Environment | string | `environment` | `""` | Deployment environment label |
 | SamplingRate | float | `sampling_rate` | `1.0` | Trace sampling rate (0.0–1.0) |
-| Insecure | bool | `insecure` | `true` | Use insecure connection (no TLS) |
+| Insecure | bool | `insecure` | `false` | Connect without TLS |
 
 ---
 
@@ -107,12 +143,11 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 |-------|------|----------|---------|-------------|
 | Enabled | bool | `enabled` | `false` | Enable rate limiting |
 | GlobalRPS | float | `global_rps` | `10000` | Global requests per second |
-| GlobalBurst | int | `global_burst` | `20000` | Global burst size |
+| GlobalBurst | int | `global_burst` | twice the rate | Global burst size |
 | PerIPRPS | float | `per_ip_rps` | `100` | Per-IP requests per second |
-| PerIPBurst | int | `per_ip_burst` | `200` | Per-IP burst size |
+| PerIPBurst | int | `per_ip_burst` | twice the rate | Per-IP burst size |
 | PathLimits | array | `path_limits` | `[]` | Path-specific rate limits |
-| TrustProxy | bool | `trust_proxy` | `false` | Trust `X-Forwarded-For` header |
-| ExemptIPs | array | `exempt_ips` | `[]` | IPs that bypass rate limiting |
+| ExemptIPs | array | `exempt_ips` | `[]` | Addresses or CIDR ranges without limits |
 | CleanupInterval | duration | `cleanup_interval` | `5m` | Interval to remove stale IP limiters |
 | IPTTL | duration | `ip_ttl` | `10m` | TTL for inactive IP limiters |
 
@@ -121,8 +156,8 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
 | Path | string | `path` | `""` | Exact path or prefix (with `*`) |
-| RPS | float | `rps` | `0` | Requests per second for this path |
-| Burst | int | `burst` | `0` | Burst size for this path |
+| RPS | float | `rps` | **(required)** | Requests per second for this path |
+| Burst | int | `burst` | twice the rate | Burst size for this path |
 
 ---
 
@@ -132,7 +167,7 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 |-------|------|----------|---------|-------------|
 | Level | string | `level` | `"info"` | Minimum log level: `debug`, `info`, `warn`, `error` |
 | Format | string | `format` | `"json"` | Log format: `json` or `console` |
-| File | object | `file` | `null` | File output with rotation |
+| File | object | `file` | `null` | Also write to a file, as JSON and with rotation |
 
 #### File (`logging.file`)
 
@@ -150,7 +185,7 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| ID | string | `id` | auto-generated `"rule-N"` | Unique rule identifier |
+| ID | string | `id` | generated | Unique rule identifier |
 | Match | object | `match` | — | Request matching criteria |
 | Redirect | object | `redirect` | — | Response behavior |
 | Priority | int | `priority` | `0` | Evaluation priority (higher first) |
@@ -160,20 +195,19 @@ All YAML values support environment variable expansion using `${VAR}` or `${VAR:
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
 | Type | string | `type` | `"exact"` | Match type: `exact`, `prefix`, `regex`, `glob` |
-| Path | string | `path` | `""` | Path to match (for `exact`/`prefix`) |
+| Path | string | `path` | `""` | Path to match (for `exact`/`prefix`). Starts with `/` |
 | Pattern | string | `pattern` | `""` | Pattern to match (for `regex`/`glob`) |
-| Host | string | `host` | `""` | Hostname to match (enables host allowlist) |
-| Conditions | map | `conditions` | `null` | Additional match conditions |
+| Host | string | `host` | `""` | Hostname to match, without wildcards. A port is ignored (see the host allowlist in [RULE_TYPES.md](RULE_TYPES.md)) |
 
 #### Redirect / Response (`rules[].redirect`)
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| Status | int | `status` | inherited from `defaults.status_code` | HTTP status code (100–599) |
+| Status | int | `status` | inherited from `defaults.status_code` | HTTP status code (200–599) |
 | To | string | `to` | `""` | Redirect destination URL |
 | Location | string | `location` | `""` | Alias for `to` |
 | Body | string | `body` | `""` | Response body (for non-redirect responses) |
-| PreservePath | bool | `preserve_path` | `false` | Append matched path suffix to destination |
+| PreservePath | bool | `preserve_path` | `false` | Append the rest of the path (after a prefix, or from a glob's first wildcard) |
 | PreserveQuery | bool | `preserve_query` | inherited from `defaults.preserve_query` | Forward query string |
 | Headers | map | `headers` | `null` | Custom response headers |
 
@@ -188,10 +222,15 @@ version: "1.0"
 server:
   port: 8080                    # Main traffic port
   management_port: 8081         # Management API port
+  management_address: 0.0.0.0   # Default 127.0.0.1; others need auth
+  health_address: ":8082"       # Only /health and /ready
+  trusted_proxies:              # Whose X-Forwarded-For is believed
+    - "10.0.0.0/8"
   read_timeout: 5s
   write_timeout: 5s
   idle_timeout: 120s
-  max_connections: 100000       # 0 = unlimited
+  max_connections: 100000
+  drain_delay: 5s
 
 defaults:
   status_code: 301              # Default redirect status
@@ -219,8 +258,7 @@ auth:
     issuer: "auth.example.com"
     audience: "redirector"
   allow_ips:
-    - "127.0.0.1"
-    - "10.0.0.0/8"
+    - "10.1.2.3"                # Has all permissions without credentials
 
 tracing:
   enabled: true
@@ -236,7 +274,6 @@ rate_limit:
   global_burst: 20000
   per_ip_rps: 100
   per_ip_burst: 200
-  trust_proxy: true
   exempt_ips:
     - "10.0.0.0/8"
   path_limits:
@@ -355,14 +392,17 @@ rules_include:
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| SyncInterval | duration | `sync_interval` | `60s` | How often to check for config updates |
-| Sources | array | `sources` | `[]` | Configuration sources |
-| Targets | array | `targets` | `[]` | Push targets (redirector instances) |
+| Mode | string | `mode` | `"merge"` | `merge` combines all sources; `failover` uses the one with the highest priority that works |
+| SyncInterval | duration | `sync_interval` | `60s` | How often to fetch all sources and update all targets |
+| Sources | array | `sources` | **(required)** | Configuration sources |
 | Merge | object | `merge` | — | Multi-source merge behavior |
-| Webhook | object | `webhook` | disabled | Webhook server for push-based updates |
+| Targets | array | `targets` | `[]` | Redirector instances to push to |
+| Output | object | `output` | — | Write the rules to a file |
+| Webhook | object | `webhook` | disabled | Listener for GitHub and GitLab webhooks |
+| Monitoring | object | `monitoring` | `127.0.0.1:8083` | Listener for `/status` and `/metrics` |
 | Retry | object | `retry` | — | Retry behavior on failed pushes |
 | LogLevel | string | `log_level` | `"info"` | Log level: `debug`, `info`, `warn`, `error` |
-| LogFormat | string | `log_format` | `""` | Log format: `json` or `console` |
+| LogFormat | string | `log_format` | `"json"` | Log format: `json` or `console` |
 
 ---
 
@@ -372,9 +412,11 @@ rules_include:
 |-------|------|----------|---------|-------------|
 | Name | string | `name` | auto-generated | Human-readable source name |
 | Type | string | `type` | **(required)** | Source type (see below) |
+| Enabled | bool | `enabled` | `true` | Use this source |
 | Prefix | string | `prefix` | `""` | Auto-prepended to all rule IDs from this source |
-| Priority | int | `priority` | `0` | Merge order (higher = wins in conflicts) |
-| AllowedPaths | array | `allowed_paths` | `[]` | Restrict which path prefixes this source can define |
+| Timeout | duration | `timeout` | `30s` | Limit for each fetch, for any type. The last good version is used if it is exceeded |
+| Priority | int | `priority` | `0` | Rules of a higher source always win over those of a lower one. The highest is tried first in failover |
+| AllowedPaths | array | `allowed_paths` | `[]` | Paths that this source may define rules for. Regex and glob rules must start with a fixed part inside one of them |
 | Config | map | `config` | `{}` | Source-specific configuration (see per-type sections) |
 
 #### Source: File (`type: file`)
@@ -382,7 +424,7 @@ rules_include:
 | Config Key | Type | Default | Description |
 |------------|------|---------|-------------|
 | `path` | string | **(required)** | Local filesystem path |
-| `watch` | bool | `false` | Enable fsnotify file watching |
+| `poll_interval` | duration | `1m` | Change detection interval |
 
 #### Source: S3 (`type: s3`)
 
@@ -426,14 +468,19 @@ Environment: `STORAGE_EMULATOR_HOST` — if set, GCS uses the emulator endpoint.
 
 | Config Key | Type | Default | Description |
 |------------|------|---------|-------------|
-| `repository` | string | **(required)** | `"owner/repo"` format |
+| `repository` | string | **(required)** | `"owner/repo"`, or use `owner` and `repo` |
 | `path` | string | `"config.yaml"` | Path to config file in repo |
 | `token` | string | `""` | Personal Access Token |
 | `base_url` | string | `"https://api.github.com"` | GitHub API URL (for GHES) |
-| `strategy` | string | `"release"` | Deployment strategy: `release`, `tag`, `branch`, `commit` |
-| `environment` | string | `"production"` | Maps to branch/release channel |
+| `strategy` | string | see below | Deployment strategy: `release`, `tag`, `branch`, `commit` |
+| `ref` | string | `""` | The branch, tag or commit to use |
+| `environment` | string | `"production"` | Without `ref`: picks the branch or release channel |
 | `tag_pattern` | string | `""` | Glob for tag matching (e.g., `"v*"`) |
-| `webhook_secret` | string | `""` | Webhook payload validation secret |
+| `poll_interval` | duration | `1m` | Change detection interval |
+
+Without `strategy`, it is `commit` if `ref` is a full commit SHA, `branch` for any
+other `ref`, and `release` without a `ref`. The `commit` strategy needs a full SHA.
+A revision that does not exist is an error. This also applies to GitLab.
 
 **GitHub App auth** (alternative to PAT):
 
@@ -455,10 +502,11 @@ See [GITHUB_INTEGRATION.md](GITHUB_INTEGRATION.md) for detailed setup.
 | `base_url` | string | `"https://gitlab.com"` | GitLab URL (for self-hosted) |
 | `token` | string | `""` | PAT/Project/Group access token |
 | `token_type` | string | `"private-token"` | `"private-token"` or `"oauth"` |
-| `strategy` | string | `"release"` | Deployment strategy: `release`, `tag`, `branch`, `commit` |
-| `environment` | string | `"production"` | Maps to branch/release channel |
+| `strategy` | string | see below | Deployment strategy: `release`, `tag`, `branch`, `commit` |
+| `ref` | string | `""` | The branch, tag or commit to use |
+| `environment` | string | `"production"` | Without `ref`: picks the branch or release channel |
 | `tag_pattern` | string | `""` | Glob for tag matching |
-| `webhook_token` | string | `""` | Webhook validation token |
+| `poll_interval` | duration | `1m` | Change detection interval |
 
 #### Source: HTTP (`type: http`)
 
@@ -470,7 +518,7 @@ See [GITHUB_INTEGRATION.md](GITHUB_INTEGRATION.md) for detailed setup.
 | `bearer_token` | string | `""` | Bearer token for auth |
 | `basic_auth.username` | string | `""` | Basic auth username |
 | `basic_auth.password` | string | `""` | Basic auth password |
-| `poll_interval` | duration | `30s` | Change detection interval |
+| `poll_interval` | duration | `1m` | Change detection interval |
 
 Supports ETag-based caching automatically.
 
@@ -557,9 +605,20 @@ Supports ETag-based caching automatically.
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| ConflictResolution | string | `conflict_resolution` | `"error"` | `"error"`, `"priority"`, or `"first"` |
-| ValidateBeforePush | bool | `validate_before_push` | `false` | Validate merged config before push |
+| ConflictResolution | string | `conflict_resolution` | `"error"` | `"error"`, `"priority"`, or `"first"` (the source listed first) |
 | RequirePrefix | bool | `require_prefix` | `false` | Require all sources to have a prefix |
+
+The merged rules are always validated. `validate_before_push: true` is accepted in
+existing files; `false` is an error.
+
+---
+
+### Output (`output.file`)
+
+| Field | Type | YAML Key | Default | Description |
+|-------|------|----------|---------|-------------|
+| Path | string | `path` | **(required)** | File to replace, atomically, when the rules change |
+| Mode | int | `mode` | `0640` | File mode |
 
 ---
 
@@ -567,9 +626,18 @@ Supports ETag-based caching automatically.
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| Enabled | bool | `enabled` | `false` | Enable webhook server |
-| Port | int | `port` | `0` | Webhook server port |
-| Secret | string | `secret` | `""` | Webhook validation secret |
+| Enabled | bool | `enabled` | `false` | Listen for webhooks at `/webhook` |
+| Port | int | `port` | `8082` | Port, on all addresses |
+| Secret | string | `secret` | **(required)** | Checks the GitHub signature or GitLab token; at least 16 characters |
+
+---
+
+### Monitoring (`monitoring`)
+
+| Field | Type | YAML Key | Default | Description |
+|-------|------|----------|---------|-------------|
+| Address | string | `address` | `"127.0.0.1:8083"` | Listener for `/status`, `/metrics` and `/health`, or `off` |
+| Token | string | `token` | `""` | Bearer token for `/status` and `/metrics`. Required if the address is not loopback |
 
 ---
 
@@ -577,8 +645,8 @@ Supports ETag-based caching automatically.
 
 | Field | Type | YAML Key | Default | Description |
 |-------|------|----------|---------|-------------|
-| Attempts | int | `attempts` | `3` | Max retry attempts |
-| Delay | duration | `delay` | `1s` | Initial retry delay (exponential backoff) |
+| Attempts | int | `attempts` | `3` | Attempts to push |
+| Delay | duration | `delay` | `1s` | Delay before the first retry; doubles each time |
 
 ---
 
@@ -586,19 +654,20 @@ Supports ETag-based caching automatically.
 
 ```yaml
 # Every syncer config option with inline comments
+mode: merge                       # merge or failover
 sync_interval: 60s
 log_level: info                   # debug, info, warn, error
 log_format: json                  # json or console
 
 sources:
-  # Local file with fsnotify watching
+  # Local file
   - name: local-fallback
     type: file
     prefix: "local"
     priority: 1
     config:
       path: /etc/redirector/config.yaml
-      watch: true
+      poll_interval: 10s
 
   # AWS S3
   - name: s3-primary
@@ -609,7 +678,7 @@ sources:
       bucket: my-config-bucket
       key: config/redirector.yaml
       region: us-east-1
-      role_arn: arn:aws:iam::123456789:role/redirector-config
+      role_arn: arn:aws:iam::123456789012:role/redirector-config
       poll_interval: 5m
 
   # Azure Blob
@@ -657,8 +726,7 @@ sources:
     config:
       repository: myorg/platform-config
       path: redirects.yaml
-      strategy: branch
-      environment: main
+      ref: main
       app:
         app_id: 12345
         installation_id: 67890
@@ -755,7 +823,6 @@ sources:
 
 merge:
   conflict_resolution: priority   # error, priority, first
-  validate_before_push: true
   require_prefix: true
 
 targets:
@@ -768,10 +835,20 @@ targets:
     api_key: ${REDIRECTOR_API_KEY}
     timeout: 10s
 
+# Instead of or in addition to targets
+output:
+  file:
+    path: /var/lib/redirector/rules.yaml
+    mode: 0640
+
 webhook:
   enabled: true
-  port: 9090
-  secret: ${WEBHOOK_SECRET}
+  port: 8082
+  secret: ${WEBHOOK_SECRET}       # At least 16 characters
+
+monitoring:
+  address: 0.0.0.0:8083
+  token: ${MONITORING_TOKEN}
 
 retry:
   attempts: 3
@@ -787,17 +864,19 @@ retry:
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-config` | string | `"config.yaml"` | Path to config file or directory |
-| `-log-level` | string | `"info"` | Log level: `debug`, `info`, `warn`, `error` |
-| `-watch` | bool | `true` | Watch config for hot-reload via fsnotify |
+| `-log-level` | string | `""` | Overrides `logging.level` |
+| `-watch` | bool | `true` | Reload when the config or an included file changes |
 | `-watch-debounce` | duration | `500ms` | Debounce duration for config reload |
-| `-allow-empty` | bool | `false` | Start with empty config directory (useful with redirector-sync) |
 | `-version` | bool | `false` | Show version and exit |
+
+To start without rules, for example before `redirector-sync` pushes them, write
+`rules: []` in the config file.
 
 **Subcommands:**
 
 | Command | Description |
 |---------|-------------|
-| `redirector sync` | Trigger config reload via management API |
+| `redirector sync` | Make a running server read its local config again |
 | `redirector version` | Show version |
 | `redirector help` | Show help |
 
@@ -806,6 +885,7 @@ retry:
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-url` | string | `"http://localhost:8081"` | Management API URL |
+| `-api-key` | string | `""` | API key; prefer `REDIRECTOR_API_KEY` |
 | `-timeout` | duration | `10s` | Request timeout |
 
 ### `redirector-sync`
@@ -813,19 +893,22 @@ retry:
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-config` | string | `"syncer.yaml"` | Path to syncer configuration |
-| `-one-shot` | bool | `false` | Run once and exit |
-| `-dry-run` | bool | `false` | Fetch config but don't write output |
+| `-one-shot` | bool | `false` | Sync once and exit |
+| `-dry-run` | bool | `false` | Fetch and merge once, print the result, and exit |
 | `-lint` | bool | `false` | Lint mode: validate and exit |
 | `-lint-json` | bool | `false` | Output lint results as JSON |
 | `-lint-quiet` | bool | `false` | Only show lint errors (no warnings) |
-| `-lint-config` | string | `""` | Path to config file to lint directly |
+| `-lint-config` | string | `""` | Lint this redirector config file or directory instead of the sources |
+| `-version` | bool | `false` | Show version and exit |
 
 ### `redirector-tui`
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `-url` | string | `"http://localhost:8081"` | Management API base URL |
-| `-syncer-url` | string | `""` | Config syncer status URL for multi-team view |
+| `-api-key` | string | `""` | API key; prefer `REDIRECTOR_API_KEY` |
+| `-syncer-url` | string | `""` | Monitoring URL of `redirector-sync`, e.g. `http://localhost:8083` |
+| `-syncer-token` | string | `""` | Monitoring token; prefer `REDIRECTOR_SYNCER_TOKEN` |
 
 ---
 
@@ -840,7 +923,7 @@ Set via `-ldflags` during `go build`:
 
 Example:
 ```bash
-go build -ldflags "-X main.version=1.2.0 -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" ./cmd/redirector
+go build -ldflags "-X main.version=1.0.0 -X main.buildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" ./cmd/redirector
 ```
 
 ---
@@ -849,7 +932,9 @@ go build -ldflags "-X main.version=1.2.0 -X main.buildTime=$(date -u +%Y-%m-%dT%
 
 | Variable | Where Used | Description |
 |----------|-----------|-------------|
-| `${VAR}` / `${VAR:-default}` in YAML | All config files | Expanded before YAML parsing via `os.ExpandEnv()` |
+| `${VAR}` / `${VAR:-default}` in YAML | Local config files | Expanded in values after parsing, so they cannot add YAML structure |
+| `REDIRECTOR_API_KEY` | `redirector sync`, `redirector-tui` | API key |
+| `REDIRECTOR_SYNCER_TOKEN` | `redirector-tui` | Monitoring token of the syncer |
 | `STORAGE_EMULATOR_HOST` | GCS provider | If set, GCS uses the storage emulator endpoint |
 
 ---
@@ -858,5 +943,5 @@ go build -ldflags "-X main.version=1.2.0 -X main.buildTime=$(date -u +%Y-%m-%dT%
 
 | Signal | Action |
 |--------|--------|
-| `SIGHUP` | Trigger manual config reload (server) |
-| `SIGINT` / `SIGTERM` | Graceful shutdown (server and syncer) |
+| `SIGHUP` | Read the local config again (server) |
+| `SIGINT` / `SIGTERM` | Graceful shutdown (server and syncer). A second signal stops the server at once |

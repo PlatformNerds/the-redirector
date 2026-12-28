@@ -33,8 +33,7 @@ sources:
       - "/docs/"
       - "/api/"
     config:
-      owner: myorg
-      repo: engineering-redirects
+      repository: myorg/engineering-redirects
       path: config/rules.yaml
       ref: main
 
@@ -54,23 +53,71 @@ merge:
 targets:
   - name: redirector-prod
     url: http://redirector:8081
-    api_key: ${REDIRECTOR_API_KEY}
+    api_key: ${REDIRECTOR_API_KEY}   # needs the "write" permission
 ```
+
+[examples/multi-team](../examples/multi-team) has a version that runs without any
+accounts.
+
+- Rule IDs are unique across teams because of the prefix. Without one, or with the same
+  one, an ID that two sources use is qualified with the name of the source, for example
+  `marketing/rule-1`.
+- A rule outside of a team's `allowed_paths` is left out, with a warning in the log and
+  in `/status`. This includes regex and glob rules that could match other paths, so they
+  must start with a fixed part, such as `^/promo/`.
+- Only rules are taken from the sources. Server, auth and other settings in them are
+  ignored. `${VAR}` in a rule from a remote source is an error; only `file` sources
+  expand it.
+- A source that fails, does not answer within its `timeout`, or has lint errors is
+  replaced by its last good version, and the other teams' updates continue. If there is
+  no good version since `redirector-sync` started, the sync fails, so that no team's
+  rules disappear.
+- Errors that only exist in the combination of all rules, such as a loop between two
+  teams, fail the sync. The message names the sources.
 
 ## Conflict Resolution Modes
 
 | Mode | Behavior |
 |------|----------|
-| `error` | Fail sync if teams define rules for same path (safest) |
-| `priority` | Higher priority team wins |
-| `first` | First team to define the path wins |
+| `error` | Fail the sync if there is a conflict (default, safest) |
+| `priority` | The team with the higher `priority` wins, and the other rule is left out |
+| `first` | The same, but the order in `syncer.yaml` counts instead of `priority` |
+
+**A team cannot override a team with a higher `priority`**, in any mode. If both have a
+rule for a request, the rule of the higher team handles it, whatever the match types
+and the priorities of the rules. The priority of a rule only counts within its source
+and between sources of equal priority. To achieve this, the syncer renumbers the
+priorities in the merged rules.
+
+Therefore, give the source with catch-all rules, such as `/**`, the *lowest* priority.
+
+It is a **conflict** if two teams have a rule
+
+- for the same path of the same host. The match type, letter case, port and a final dot
+  of the host, and a final `/` make no difference; or
+- where the one that wins includes everything that the other matches, for example the
+  prefix `/docs/` of the higher team and the exact path `/docs/faq` of the lower one.
+
+A broad rule of the lower team, such as a fallback for `/`, is not a conflict. Teams of
+equal priority may also combine a broad and a specific rule, as long as the specific
+one wins.
+
+Whether two regular expressions or globs match the same path cannot always be
+detected. The higher team wins then too, but no conflict is reported, and between teams
+of equal priority the priority of the rules decides. **`allowed_paths` is the boundary
+to rely on**: a team that has it cannot affect any other path. Set it for each team that
+should not be able to.
 
 ---
 
-## Simple Configuration (Single Source)
+## One Set of Rules with a Fallback
+
+With `mode: failover`, the source with the highest priority that works is used,
+instead of merging all of them:
 
 ```yaml
 # syncer.yaml
+mode: failover
 sync_interval: 5m
 
 sources:
@@ -91,7 +138,89 @@ sources:
 targets:
   - name: redirector
     url: http://localhost:8081
+    api_key: ${REDIRECTOR_API_KEY}
 ```
+
+---
+
+## Delivery
+
+**Pushing** to `targets` sends the rules to `POST /api/v1/config` of each redirector.
+The redirector must have authentication enabled, and its management API must be
+reachable. List every instance: a load balancer or Kubernetes Service would pass each
+push to only one of them. Rules that were pushed are lost when a redirector restarts
+or reloads its local file, and come back with the next sync.
+
+**Writing** to a file suits a redirector on the same machine or in the same pod. It
+watches the file, which survives restarts:
+
+```yaml
+output:
+  file:
+    path: /var/lib/redirector/rules.yaml
+```
+
+The file contains only rules. If the redirector is started with the directory as
+`-config`, put its `server` and other settings into a second file there. The file is
+replaced atomically, and only if the rules changed.
+
+A sync succeeds only if all targets accepted the rules. Each push is retried
+(`retry`) and repeated at every `sync_interval`.
+
+---
+
+## Webhooks
+
+```yaml
+webhook:
+  enabled: true
+  port: 8082
+  secret: ${WEBHOOK_SECRET}
+```
+
+Send GitHub or GitLab webhooks to `http://<host>:8082/webhook` with the same secret.
+A request without a valid signature or token gets a 403. The secret is mandatory and
+has at least 16 characters, for example from `openssl rand -hex 32`. A valid webhook
+starts a sync of all sources; the revision that is used still depends on `strategy`.
+
+The response has the `status` `ok`; `degraded` if a source could not be used and its last
+good version stays in place; or `lint_failed` with a 422 and the issues.
+
+---
+
+## Monitoring
+
+`/status`, `/metrics` and `/health` are served on `127.0.0.1:8083`. To reach them from
+elsewhere, set an address and a token, which clients send as a bearer token. Without a
+token, requests have to use `localhost` or a loopback address as the host name:
+
+```yaml
+monitoring:
+  address: 0.0.0.0:8083
+  token: ${MONITORING_TOKEN}
+```
+
+`/health` needs no token and reports a `status`:
+
+- `healthy`
+- `degraded` if the last sync failed or a source could not be used, for example because
+  it did not answer in time. `/status` and the log say which one and why
+- `stalled`, with a 503, if a sync takes longer than all timeouts together
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `redirector_sync_sync_total` | Counter | status | Syncs |
+| `redirector_sync_sync_duration_seconds` | Histogram | status | Duration of syncs |
+| `redirector_sync_last_sync_timestamp_seconds` | Gauge | | Time of the last sync |
+| `redirector_sync_last_sync_success` | Gauge | | 1 if it succeeded, else 0 |
+| `redirector_sync_source_up` | Gauge | source | 1 if the source delivered valid rules the last time, else 0 |
+| `redirector_sync_source_last_success_timestamp_seconds` | Gauge | source | When it last did |
+| `redirector_sync_fetch_total` | Counter | source, status | Fetches; the status is `success`, `failure` or `timeout` |
+| `redirector_sync_fetch_duration_seconds` | Histogram | source | Duration of fetches |
+| `redirector_sync_push_total` | Counter | target, status | Pushes |
+| `redirector_sync_push_duration_seconds` | Histogram | target | Duration of pushes |
+| `redirector_sync_rules_fetched` | Gauge | | Rules in the last successful sync |
+| `redirector_sync_lint_errors_total` | Counter | source | Lint errors |
 
 ---
 
@@ -104,7 +233,7 @@ targets:
 # One-shot (fetch once and exit)
 ./redirector-sync --config syncer.yaml --one-shot
 
-# Dry run (fetch but don't write)
+# Dry run (print the merged rules, deliver nothing)
 ./redirector-sync --config syncer.yaml --dry-run
 ```
 
@@ -112,7 +241,7 @@ targets:
 
 ## Config Linting
 
-Validate configuration and detect issues before deployment. Lint is integrated into `redirector-sync` and also runs automatically during sync (errors block sync, warnings are logged).
+Validate configuration and detect issues before deployment. Lint is integrated into `redirector-sync` and also runs during each sync. A source with errors is not used, and warnings are logged at debug level.
 
 ```bash
 # Basic validation
@@ -133,7 +262,6 @@ Validate configuration and detect issues before deployment. Lint is integrated i
 - Duplicate rule IDs
 - Overlapping patterns (rules that match same paths)
 - Greedy patterns without negative priority
-- Regex performance issues (nested quantifiers, multiple `.*`)
 - Unreachable rules (shadowed by higher-priority rules)
 - Missing default status codes
 
@@ -171,6 +299,9 @@ When your syncer config defines multiple sources, lint automatically detects con
 
 The syncer config already encodes source names, prefixes, and priorities — no extra arguments needed.
 
+This reports every overlap, including those that a sync accepts because it is clear
+which team wins (see [Conflict Resolution Modes](#conflict-resolution-modes)).
+
 Example output:
 ```
 The Redirector - Multi-Team Config Linter
@@ -190,7 +321,7 @@ These rules from different teams may conflict at runtime:
      Rules: eng/api-users, platform/api-override
      Type: exact
 
-  2. Prefix rules overlap: '/docs/' and '/docs/v1/' may match the same paths
+  2. prefix '/docs/' and prefix '/docs/v1/' match the same paths
      Path: /docs/ vs /docs/v1/
      Teams: marketing vs engineering
      Rules: marketing/docs-redirect, eng/docs-v1
@@ -209,7 +340,8 @@ The linter detects redirect loops that would cause infinite request cycles. This
 
 #### How It Works
 
-The linter builds a **directed graph** from all redirect rules and runs **depth-first search (DFS)** cycle detection:
+The linter makes up a request for each rule and follows it, with the matching of the
+redirector, until the redirects leave this service or repeat:
 
 ```
  ┌──────────┐     ┌──────────┐     ┌──────────┐
@@ -221,7 +353,9 @@ The linter builds a **directed graph** from all redirect rules and runs **depth-
        └──────────────────────────────────┘
 ```
 
-Each rule is an edge: from the path it matches to the path it redirects to. When the graph has a cycle, the linter traces the full chain and reports it as an error.
+A destination belongs to this service if it has no host, or a host that a rule names.
+Moving `old.example.com/docs` to `new.example.com/docs` is not a loop, even if there
+are rules for both hosts.
 
 #### What It Detects
 
@@ -373,7 +507,9 @@ fi
 
 #### Webhook Response
 
-When the syncer receives a webhook and the fetched config has lint errors, the response includes the full issue list (instead of a generic "Sync failed"):
+If lint errors block a sync that a webhook started, the response lists them. That
+happens if they only exist in the merged rules, or if the source has no last good
+version:
 
 ```
 POST /webhook → HTTP 422 Unprocessable Entity
@@ -381,12 +517,14 @@ POST /webhook → HTTP 422 Unprocessable Entity
 ```json
 {
   "status": "lint_failed",
-  "source": "github-primary",
-  "message": "lint errors found in config from source github-primary (1 errors)",
+  "source": "merged",
+  "sources": ["engineering", "marketing"],
+  "message": "1 lint errors in the merged rules of engineering, marketing, first: Circular redirect detected: old-home -> new-home -> old-home",
   "issues": [
     {
       "severity": "error",
       "rule_id": "old-home",
+      "rule_ids": ["old-home", "new-home"],
       "message": "Circular redirect detected: old-home -> new-home -> old-home",
       "suggestion": "Remove one rule from the chain or change a destination to break the cycle"
     }
@@ -400,7 +538,7 @@ This lets CI pipelines that trigger syncs via webhook inspect the response and p
 
 | Rule Type | Detection | Notes |
 |-----------|-----------|-------|
-| Exact | Deterministic | Full cycle detection via graph analysis |
+| Exact | Deterministic | Follows the redirects of the path |
 | Prefix | Deterministic | Includes `preserve_path` self-loop detection |
 | Regex | Best-effort (samples) | Generates representative paths and traces them; reported as warnings |
 | Glob | Best-effort (samples) | Same sample-based approach as regex; reported as warnings |
@@ -414,15 +552,10 @@ Enable debug output to diagnose integration issues:
 
 ```yaml
 # syncer.yaml
-log_level: debug   # trace, debug, info (default), warn, error, fatal
-
-sources:
-  - name: "github-config"
-    type: github
-    # ...
+log_level: debug   # debug, info (default), warn, error
 ```
 
-Debug logging shows source creation details (with secrets redacted), fetch flow with resolved refs, API URLs, content sizes, and content previews on parse failures.
+Settings and fetched content are not logged, because they can contain secrets.
 
 ---
 
@@ -430,7 +563,7 @@ Debug logging shows source creation details (with secrets redacted), fetch flow 
 
 | Source | Type | Auth Options | Description |
 |--------|------|--------------|-------------|
-| File | `file` | — | Local filesystem (YAML, JSON) |
+| File | `file` | — | Local filesystem |
 | AWS S3 | `s3` | IAM, cross-account role | S3 bucket with IAM/cross-account support |
 | Azure Blob Storage | `azureblob` | Connection string, account key, SAS, Managed Identity | Azure Storage containers |
 | GCP Cloud Storage | `gcs` | Application Default Credentials, service account | GCS buckets |
@@ -578,7 +711,7 @@ sources:
     config:
       bucket: test-bucket
       object: config.yaml
-      endpoint: http://localhost:4443
+      endpoint: http://localhost:4443/storage/v1/
 ```
 
 The GCS provider also respects the `STORAGE_EMULATOR_HOST` environment variable.
@@ -609,7 +742,7 @@ sources:
       path: config/rules.yaml
       token: ${GITHUB_TOKEN}
       strategy: branch
-      environment: main           # Track the 'main' branch
+      ref: main                   # Track the 'main' branch
 
   # PAT auth, tag strategy with pattern
   - name: github-tags
@@ -643,28 +776,29 @@ sources:
       token: ${GITHUB_TOKEN}
       base_url: https://github.corp.example.com/api/v3
       strategy: branch
-      environment: main
+      ref: main
 
-  # Webhook-triggered sync (instant updates on push)
-  - name: github-webhook
+  # Pinned to a commit
+  - name: github-pinned
     type: github
     config:
       repository: myorg/redirector-config
       path: config/rules.yaml
       token: ${GITHUB_TOKEN}
-      strategy: branch
-      environment: main
-      webhook_secret: ${GITHUB_WEBHOOK_SECRET}
+      strategy: commit
+      ref: 0123456789abcdef0123456789abcdef01234567
 ```
 
 **Deployment strategies:**
 
 | Strategy | Behavior |
 |----------|----------|
-| `release` | Only deploy from published GitHub Releases (default, safest) |
-| `tag` | Deploy from git tags matching `tag_pattern` glob |
-| `branch` | Track a branch (set via `environment`) |
-| `commit` | Pin to a specific commit SHA |
+| `release` | The newest release (default without `ref`). `environment: production` skips pre-releases, `staging` uses only pre-releases |
+| `tag` | The newest tag that matches the `tag_pattern` glob |
+| `branch` | The branch in `ref` (default if `ref` is not a commit SHA) |
+| `commit` | The full commit SHA in `ref` (default if `ref` is one) |
+
+If the revision cannot be found, the fetch fails. It never falls back to another one.
 
 See [GITHUB_INTEGRATION.md](GITHUB_INTEGRATION.md) for detailed GitHub App setup.
 
@@ -696,7 +830,7 @@ sources:
       token: ${GITLAB_OAUTH_TOKEN}
       token_type: oauth
       strategy: branch
-      environment: main
+      ref: main
 
   # Tag strategy with pattern matching
   - name: gitlab-tags
@@ -717,17 +851,6 @@ sources:
       base_url: https://gitlab.corp.example.com
       token: ${GITLAB_TOKEN}
       strategy: release
-
-  # Webhook-triggered sync
-  - name: gitlab-webhook
-    type: gitlab
-    config:
-      project: mygroup/redirector-config
-      path: config/rules.yaml
-      token: ${GITLAB_TOKEN}
-      strategy: branch
-      environment: main
-      webhook_token: ${GITLAB_WEBHOOK_TOKEN}
 ```
 
 ---

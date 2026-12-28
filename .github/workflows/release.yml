@@ -1,300 +1,174 @@
+# Pushing a version tag such as v1.0.0 releases it. Merging to main does not.
+# See "Releasing" in CONTRIBUTING.md.
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g., v1.0.0)'
-        required: true
-        type: string
-  workflow_call:
-    inputs:
-      version:
-        description: 'Version tag (e.g., v1.0.0)'
+        description: 'Existing tag to release again after a failure (e.g., v1.0.0)'
         required: true
         type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
-  GO_VERSION: '1.25'
-  REGISTRY: ghcr.io
+  TAG: ${{ inputs.version || github.ref_name }}
+  HELM_VERSION: v4.3.3
 
 jobs:
-  # Normalize version from either trigger source
-  resolve-version:
-    name: Resolve Version
+  verify:
+    name: Verify
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      docker_version: ${{ steps.resolve.outputs.docker_version }}
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      image: ${{ steps.version.outputs.image }}
+      image_tags: ${{ steps.version.outputs.image_tags }}
+      latest: ${{ steps.version.outputs.latest }}
     steps:
-      - name: Resolve version
-        id: resolve
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ -n "$INPUT_VERSION" ]; then
-            VERSION="$INPUT_VERSION"
-          else
-            VERSION="${GITHUB_REF#refs/tags/}"
-          fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "docker_version=${VERSION#v}" >> $GITHUB_OUTPUT
-          echo "Resolved version: ${VERSION}"
-
-  # Run tests before release
-  test:
-    name: Test
-    runs-on: ubuntu-latest
-    needs: resolve-version
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-version.outputs.version }}
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Check the version
+        id: version
+        run: ./scripts/release-version.sh "$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the tag is on main
+        run: git merge-base --is-ancestor HEAD origin/main
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
+          cache: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
 
       - name: Run tests
-        run: go test -v -race ./...
+        env:
+          REQUIRE_HELM: "1"
+        run: go test -race ./...
 
-  # Build binaries for all platforms
   build:
     name: Build Binaries
     runs-on: ubuntu-latest
-    needs: [test, resolve-version]
-    strategy:
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: windows
-            goarch: amd64
-
+    needs: verify
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-version.outputs.version }}
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
+          cache: false
 
-      - name: Build binaries
-        env:
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          mkdir -p dist
+      - name: Build archives
+        run: ./scripts/build-dist.sh "$TAG"
 
-          # Set binary extension for Windows
-          EXT=""
-          if [ "$GOOS" = "windows" ]; then
-            EXT=".exe"
-          fi
-
-          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          # Build all binaries
-          for cmd in redirector redirector-sync redirector-tui; do
-            OUTPUT="dist/${cmd}-${GOOS}-${GOARCH}${EXT}"
-            CGO_ENABLED=0 go build \
-              -ldflags="-s -w -X main.version=${VERSION} -X main.buildTime=${BUILD_TIME}" \
-              -o "${OUTPUT}" \
-              "./cmd/${cmd}"
-          done
-
-          # Create archive
-          cd dist
-          if [ "$GOOS" = "windows" ]; then
-            zip "../the-redirector-${VERSION}-${GOOS}-${GOARCH}.zip" *
-          else
-            tar -czvf "../the-redirector-${VERSION}-${GOOS}-${GOARCH}.tar.gz" *
-          fi
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: |
-            the-redirector-*.tar.gz
-            the-redirector-*.zip
+          name: dist
+          path: dist/
           if-no-files-found: error
 
-  # Create GitHub Release
-  release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    needs: [build, resolve-version]
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve-version.outputs.version }}
-          fetch-depth: 0
-
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts/
-          pattern: release-*
-
-      - name: Prepare release assets
-        run: |
-          mkdir -p release-assets
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec mv {} release-assets/ \;
-
-          # Generate checksums
-          cd release-assets
-          sha256sum * > checksums.txt
-
-      - name: Generate release notes
-        env:
-          VERSION: ${{ needs.resolve-version.outputs.version }}
-        run: |
-          # Find the previous tag
-          PREV_TAG=$(git tag --sort=-v:refname | grep '^v' | sed -n '2p' || echo "")
-
-          if [ -n "$PREV_TAG" ]; then
-            RANGE="${PREV_TAG}..${VERSION}"
-          else
-            RANGE="${VERSION}"
-          fi
-
-          echo "## What's Changed" > release_notes.md
-          echo "" >> release_notes.md
-
-          # Collect commits by category
-          FEATURES=""
-          FIXES=""
-          IMPROVEMENTS=""
-          REMOVALS=""
-          OTHER=""
-
-          while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            case "$line" in
-              Add*|Implement*)
-                FEATURES="${FEATURES}- ${line}"$'\n' ;;
-              Fix*)
-                FIXES="${FIXES}- ${line}"$'\n' ;;
-              Update*|Improve*|Rename*|Simplify*)
-                IMPROVEMENTS="${IMPROVEMENTS}- ${line}"$'\n' ;;
-              Remove*)
-                REMOVALS="${REMOVALS}- ${line}"$'\n' ;;
-              *)
-                OTHER="${OTHER}- ${line}"$'\n' ;;
-            esac
-          done < <(git log --pretty=format:"%s" "$RANGE" 2>/dev/null || echo "")
-
-          if [ -n "$FEATURES" ]; then
-            echo "### New Features" >> release_notes.md
-            echo "$FEATURES" >> release_notes.md
-          fi
-
-          if [ -n "$FIXES" ]; then
-            echo "### Bug Fixes" >> release_notes.md
-            echo "$FIXES" >> release_notes.md
-          fi
-
-          if [ -n "$IMPROVEMENTS" ]; then
-            echo "### Improvements" >> release_notes.md
-            echo "$IMPROVEMENTS" >> release_notes.md
-          fi
-
-          if [ -n "$REMOVALS" ]; then
-            echo "### Removals" >> release_notes.md
-            echo "$REMOVALS" >> release_notes.md
-          fi
-
-          if [ -n "$OTHER" ]; then
-            echo "### Other Changes" >> release_notes.md
-            echo "$OTHER" >> release_notes.md
-          fi
-
-          echo "" >> release_notes.md
-          echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${VERSION}" >> release_notes.md
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ needs.resolve-version.outputs.version }}
-          name: Release ${{ needs.resolve-version.outputs.version }}
-          draft: false
-          prerelease: ${{ contains(needs.resolve-version.outputs.version, '-') }}
-          body_path: release_notes.md
-          files: |
-            release-assets/*
-
-  # Build and push Docker image
   docker:
     name: Docker
     runs-on: ubuntu-latest
-    needs: [test, resolve-version]
+    needs: [verify, build]
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve-version.outputs.version }}
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
 
-      - name: Compute Docker tags
-        id: tags
-        env:
-          DOCKER_VERSION: ${{ needs.resolve-version.outputs.docker_version }}
-          IMAGE: ghcr.io/${{ github.repository }}
-        run: |
-          # Parse semver components (e.g., 1.2.3 from v1.2.3)
-          MAJOR=$(echo "$DOCKER_VERSION" | cut -d. -f1)
-          MINOR=$(echo "$DOCKER_VERSION" | cut -d. -f2)
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-          TAGS="${IMAGE}:${DOCKER_VERSION}"
-          TAGS="${TAGS},${IMAGE}:${MAJOR}.${MINOR}"
-          TAGS="${TAGS},${IMAGE}:${MAJOR}"
-          TAGS="${TAGS},${IMAGE}:latest"
-
-          echo "tags=${TAGS}" >> $GITHUB_OUTPUT
-          echo "Docker tags: ${TAGS}"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          build-args: |
-            VERSION=${{ needs.resolve-version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ needs.verify.outputs.image_tags }}
+          build-args: VERSION=${{ env.TAG }}
+
+  # The chart refers to the image, so it comes after it.
+  chart:
+    name: Helm Chart
+    runs-on: ubuntu-latest
+    needs: [verify, docker]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Package and push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          echo "$GITHUB_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm package charts/the-redirector
+          helm push "the-redirector-$VERSION.tgz" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
+  # Last, so that a release is only announced once everything is available.
+  release:
+    name: GitHub Release
+    runs-on: ubuntu-latest
+    needs: [verify, build, docker, chart]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - name: Take the release notes from the changelog
+        run: ./scripts/release-notes.sh "$TAG" > notes.md
+
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: ${{ env.TAG }}
+          name: ${{ env.TAG }}
+          prerelease: ${{ needs.verify.outputs.prerelease }}
+          make_latest: ${{ needs.verify.outputs.latest }}
+          body_path: notes.md
+          files: dist/*
+          fail_on_unmatched_files: true

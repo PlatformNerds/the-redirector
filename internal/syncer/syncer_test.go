@@ -6,635 +6,538 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
-	"github.com/PlatformNerds/the-redirector/internal/providers"
+	"github.com/PlatformNerds/the-redirector/internal/metrics"
 )
 
-// mockSource is a test source that returns a fixed config.
-type mockSource struct {
-	name   string
-	config *config.Config
-	err    error
+// fakeSource returns fixed rules, or an error if yaml is empty.
+type fakeSource struct {
+	yaml    string
+	updates chan *config.Config
+	fetches atomic.Int32
 }
 
-func (m *mockSource) Name() string                                             { return m.name }
-func (m *mockSource) Fetch(ctx context.Context) (*config.Config, error)        { return m.config, m.err }
-func (m *mockSource) Validate(ctx context.Context) error                       { return nil }
-func (m *mockSource) Close() error                                             { return nil }
-func (m *mockSource) SupportsWatch() bool                                      { return false }
-func (m *mockSource) Watch(ctx context.Context) (<-chan *config.Config, error) { return nil, nil }
-
-func init() {
-	// Register mock source type
-	providers.Registry.Register("mock", func(cfg map[string]interface{}) (providers.Source, error) {
-		return &mockSource{name: "mock"}, nil
-	})
+func (f *fakeSource) Name() string                   { return "fake" }
+func (f *fakeSource) Validate(context.Context) error { return nil }
+func (f *fakeSource) Close() error                   { return nil }
+func (f *fakeSource) SupportsWatch() bool            { return f.updates != nil }
+func (f *fakeSource) Watch(context.Context) (<-chan *config.Config, error) {
+	return f.updates, nil
 }
 
-func TestSyncer_MergeWithPrefixes(t *testing.T) {
-	// Create syncer with two sources
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "error",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "marketing", Prefix: "marketing", Priority: 10},
-			{Name: "engineering", Prefix: "eng", Priority: 20},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "marketing",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "campaign", Match: config.Match{Path: "/promo/spring"}},
-					},
-				},
-			},
-			&mockSource{
-				name: "engineering",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "docs-v2", Match: config.Match{Path: "/docs/v1/"}},
-					},
-				},
-			},
-		},
+func (f *fakeSource) Fetch(context.Context) (*config.Config, error) {
+	f.fetches.Add(1)
+	if f.yaml == "" {
+		return nil, errors.New("source is down")
 	}
+	return config.ParseBytes([]byte(f.yaml))
+}
 
-	cfg, err := s.fetchAndMerge(context.Background())
-	if err != nil {
-		t.Fatalf("fetchAndMerge failed: %v", err)
+func rule(id, matchType, path string) string {
+	key := "path"
+	if matchType == "regex" || matchType == "glob" {
+		key = "pattern"
 	}
+	return fmt.Sprintf("- {id: %s, match: {type: %s, %s: %q}, redirect: {to: 'https://%s.example.com/'}}\n", id, matchType, key, path, id)
+}
 
-	if len(cfg.Rules) != 2 {
-		t.Errorf("Expected 2 rules, got %d", len(cfg.Rules))
+func rules(lines ...string) *fakeSource {
+	return &fakeSource{yaml: "rules:\n" + strings.Join(lines, "")}
+}
+
+// build creates a syncer whose sources are the given fakes.
+func build(t *testing.T, cfg *Config, sources ...*fakeSource) *Syncer {
+	t.Helper()
+	for i := range cfg.Sources {
+		if cfg.Sources[i].Timeout == 0 {
+			cfg.Sources[i].Timeout = 5 * time.Second
+		}
 	}
+	s := newSyncer(cfg, metrics.NewSyncerMetrics())
+	for _, source := range sources {
+		s.sources = append(s.sources, source)
+	}
+	return s
+}
 
-	// Check rule ID prefixing
-	ruleIDs := make(map[string]bool)
+func twoSources(mutate ...func(*Config)) *Config {
+	cfg := DefaultConfig()
+	cfg.Sources = []SourceConfig{
+		{Name: "low", Prefix: "l", Priority: 10},
+		{Name: "high", Prefix: "h", Priority: 100},
+	}
+	cfg.Retry = RetryConfig{Attempts: 1, Delay: time.Millisecond}
+	for _, f := range mutate {
+		f(cfg)
+	}
+	return cfg
+}
+
+func conflicts(mode string) func(*Config) {
+	return func(c *Config) { c.Merge.ConflictResolution = mode }
+}
+
+func ids(cfg *config.Config) string {
+	var out []string
 	for _, r := range cfg.Rules {
-		ruleIDs[r.ID] = true
+		out = append(out, r.ID)
 	}
-
-	if !ruleIDs["marketing/campaign"] {
-		t.Error("Expected rule ID 'marketing/campaign'")
-	}
-	if !ruleIDs["eng/docs-v2"] {
-		t.Error("Expected rule ID 'eng/docs-v2'")
-	}
+	return strings.Join(out, " ")
 }
 
-func TestSyncer_ConflictDetection(t *testing.T) {
-	// Create syncer with conflicting rules
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "error",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "source1", Prefix: "s1", Priority: 10},
-			{Name: "source2", Prefix: "s2", Priority: 20},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "source1",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/same-path"}},
-					},
-				},
-			},
-			&mockSource{
-				name: "source2",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule2", Match: config.Match{Path: "/same-path"}},
-					},
-				},
-			},
-		},
-	}
+func TestMerge_Conflicts(t *testing.T) {
+	low := func() *fakeSource { return rules(rule("a", "exact", "/same"), rule("b", "exact", "/low")) }
+	high := func() *fakeSource { return rules(rule("a", "exact", "/same"), rule("c", "exact", "/high")) }
 
-	_, err := s.fetchAndMerge(context.Background())
-	if err == nil {
-		t.Error("Expected conflict error, got nil")
-	}
-
-	// Check merge report has the conflict
-	report := s.GetLastReport()
-	if report == nil {
-		t.Fatal("Expected merge report")
-	}
-	if len(report.Conflicts) != 1 {
-		t.Errorf("Expected 1 conflict, got %d", len(report.Conflicts))
-	}
-}
-
-func TestSyncer_ConflictResolutionPriority(t *testing.T) {
-	// Create syncer with priority-based conflict resolution
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "priority",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "low-priority", Prefix: "low", Priority: 10},
-			{Name: "high-priority", Prefix: "high", Priority: 100},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "low-priority",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule", Match: config.Match{Path: "/conflict"}, Redirect: config.Redirect{To: "https://low.example.com"}},
-					},
-				},
-			},
-			&mockSource{
-				name: "high-priority",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule", Match: config.Match{Path: "/conflict"}, Redirect: config.Redirect{To: "https://high.example.com"}},
-					},
-				},
-			},
-		},
-	}
-
-	cfg, err := s.fetchAndMerge(context.Background())
-	if err != nil {
-		t.Fatalf("fetchAndMerge failed: %v", err)
-	}
-
-	// Should have 1 rule (high priority wins)
-	if len(cfg.Rules) != 1 {
-		t.Errorf("Expected 1 rule, got %d", len(cfg.Rules))
-	}
-
-	// Check high priority rule won
-	if cfg.Rules[0].Redirect.To != "https://high.example.com" {
-		t.Errorf("Expected high priority rule, got %s", cfg.Rules[0].Redirect.To)
-	}
-}
-
-func TestSyncer_AllowedPaths(t *testing.T) {
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "error",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{
-				Name:         "restricted",
-				Prefix:       "restricted",
-				Priority:     10,
-				AllowedPaths: []string{"/allowed/"},
-			},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "restricted",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "allowed-rule", Match: config.Match{Path: "/allowed/page"}},
-						{ID: "forbidden-rule", Match: config.Match{Path: "/forbidden/page"}},
-					},
-				},
-			},
-		},
-	}
-
-	cfg, err := s.fetchAndMerge(context.Background())
-	if err != nil {
-		t.Fatalf("fetchAndMerge failed: %v", err)
-	}
-
-	// Should have only 1 rule (the allowed one)
-	if len(cfg.Rules) != 1 {
-		t.Errorf("Expected 1 rule, got %d", len(cfg.Rules))
-	}
-
-	// Check it's the allowed rule
-	if cfg.Rules[0].ID != "restricted/allowed-rule" {
-		t.Errorf("Expected 'restricted/allowed-rule', got %s", cfg.Rules[0].ID)
-	}
-
-	// Check warning was generated
-	report := s.GetLastReport()
-	if len(report.Warnings) != 1 {
-		t.Errorf("Expected 1 warning about skipped rule, got %d", len(report.Warnings))
-	}
-}
-
-func TestSyncer_RequirePrefix(t *testing.T) {
-	cfg := &Config{
-		Merge: MergeConfig{
-			RequirePrefix: true,
-		},
-		Sources: []SourceConfig{
-			{Name: "no-prefix", Type: "mock", Priority: 10},
-		},
-	}
-
-	_, err := New(cfg)
-	if err == nil {
-		t.Error("Expected error for missing prefix when require_prefix is true")
-	}
-}
-
-func TestSyncer_MergeReport(t *testing.T) {
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "error",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "source1", Prefix: "s1", Priority: 10},
-			{Name: "source2", Prefix: "s2", Priority: 20},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "source1",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/path1"}},
-						{ID: "rule2", Match: config.Match{Path: "/path2"}},
-					},
-				},
-			},
-			&mockSource{
-				name: "source2",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule3", Match: config.Match{Path: "/path3"}},
-					},
-				},
-			},
-		},
-	}
-
-	_, err := s.fetchAndMerge(context.Background())
-	if err != nil {
-		t.Fatalf("fetchAndMerge failed: %v", err)
-	}
-
-	report := s.GetLastReport()
-	if report == nil {
-		t.Fatal("Expected merge report")
-	}
-
-	if report.TotalRules != 3 {
-		t.Errorf("Expected 3 total rules, got %d", report.TotalRules)
-	}
-
-	if len(report.Sources) != 2 {
-		t.Errorf("Expected 2 sources in report, got %d", len(report.Sources))
-	}
-
-	// Check source contributions
-	for _, src := range report.Sources {
-		if src.Name == "source1" && src.RuleCount != 2 {
-			t.Errorf("Expected source1 to have 2 rules, got %d", src.RuleCount)
+	for mode, want := range map[string]string{
+		ConflictPriority: "h/a h/c l/b",
+		ConflictFirst:    "l/a l/b h/c",
+	} {
+		s := build(t, twoSources(conflicts(mode)), low(), high())
+		got, err := s.fetchAndMerge(context.Background())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if src.Name == "source2" && src.RuleCount != 1 {
-			t.Errorf("Expected source2 to have 1 rule, got %d", src.RuleCount)
+		if ids(got) != want {
+			t.Errorf("%s: rules %q, want %q", mode, ids(got), want)
+		}
+		if report := s.GetStatus().LastMergeReport; len(report.Conflicts) != 1 || report.Conflicts[0].Resolution == "" {
+			t.Errorf("%s: conflicts %+v", mode, report.Conflicts)
+		}
+	}
+
+	s := build(t, twoSources(), low(), high())
+	if _, err := s.fetchAndMerge(context.Background()); err == nil || !strings.Contains(err.Error(), "l/a") {
+		t.Errorf("error mode: %v", err)
+	}
+	if report := s.GetStatus().LastMergeReport; len(report.Conflicts) != 1 {
+		t.Errorf("conflict missing from report: %+v", report)
+	}
+}
+
+func TestMerge_WhatCountsAsConflict(t *testing.T) {
+	tests := []struct {
+		name     string
+		a, b     string
+		conflict bool
+	}{
+		{"same prefix with and without slash", rule("a", "prefix", "/x"), rule("b", "prefix", "/x/"), true},
+		{"exact and prefix on the same path", rule("a", "exact", "/x"), rule("b", "prefix", "/x"), true},
+		{"different hosts",
+			"- {id: a, match: {host: a.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n",
+			"- {id: b, match: {host: b.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n", false},
+		{"host case",
+			"- {id: a, match: {host: A.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n",
+			"- {id: b, match: {host: a.example, path: /x, type: exact}, redirect: {to: https://example.com}}\n", true},
+	}
+	for _, tt := range tests {
+		_, err := build(t, twoSources(), rules(tt.a), rules(tt.b)).fetchAndMerge(context.Background())
+		if (err != nil) != tt.conflict {
+			t.Errorf("%s: error = %v", tt.name, err)
 		}
 	}
 }
 
-// computeGitHubSignature generates a valid X-Hub-Signature-256 value.
-func computeGitHubSignature(secret string, body []byte) string {
+func TestMerge_AllowedPaths(t *testing.T) {
+	tests := []struct {
+		matchType, path string
+		allowed         bool
+	}{
+		{"exact", "/promo", true},
+		{"exact", "/promo/a", true},
+		{"exact", "/promotions", false},
+		{"prefix", "/promo/", true},
+		{"prefix", "/promo/a", true},
+		{"prefix", "/promotions", false},
+		{"prefix", "/", false},
+		{"glob", "/promo/*", true},
+		{"glob", "/promo/a", true},
+		{"glob", "/promo*", false},
+		{"glob", "/pro?o/a", false},
+		{"glob", "/**", false},
+		{"regex", "^/promo/(.*)$", true},
+		{"regex", "^/promo/a|^/promo/b", false}, // not provable, so refused
+		{"regex", "^/promo/a|/admin", false},
+		{"regex", "^/promo(tions)?/", false},
+		{"regex", "/promo/", false},
+		{"regex", "(?m)^/promo/", false},
+		{"regex", "(?i)^/promo/", false},
+		{"regex", "^.*/promo/", false},
+	}
+	for _, tt := range tests {
+		cfg := DefaultConfig()
+		cfg.Sources = []SourceConfig{{Name: "team", AllowedPaths: []string{"/other/", "/promo"}}}
+		s := build(t, cfg, rules(rule("other", "exact", "/other/x"), rule("r", tt.matchType, tt.path)))
+		got, err := s.fetchAndMerge(context.Background())
+		if err != nil {
+			t.Errorf("%s %s: %v", tt.matchType, tt.path, err)
+			continue
+		}
+		if (len(got.Rules) == 2) != tt.allowed {
+			t.Errorf("%s %s: allowed = %v", tt.matchType, tt.path, !tt.allowed)
+		}
+		if warnings := s.GetStatus().LastMergeReport.Warnings; (len(warnings) == 0) != tt.allowed {
+			t.Errorf("%s %s: warnings %v", tt.matchType, tt.path, warnings)
+		}
+	}
+}
+
+// A source that fails must not make its redirects disappear.
+func TestMerge_FailedSource(t *testing.T) {
+	a, b := rules(rule("a", "exact", "/a")), &fakeSource{}
+	s := build(t, twoSources(), a, b)
+	if _, err := s.fetchAndMerge(context.Background()); err == nil {
+		t.Fatal("merged although a source was never fetched")
+	}
+
+	b.yaml = rules(rule("b", "exact", "/b")).yaml
+	if _, err := s.fetchAndMerge(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	b.yaml = ""
+	got, err := s.fetchAndMerge(context.Background())
+	if err != nil || ids(got) != "h/b l/a" {
+		t.Fatalf("rules %v, error %v", got, err)
+	}
+	report := s.GetStatus().LastMergeReport
+	if len(report.Warnings) != 1 || report.Sources[1].Error == "" {
+		t.Errorf("failure not reported: %+v", report)
+	}
+}
+
+func TestFailover(t *testing.T) {
+	failover := func(c *Config) { c.Mode = ModeFailover }
+	low := rules(rule("a", "exact", "/same"))
+	high := rules(rule("a", "exact", "/same"))
+	s := build(t, twoSources(failover), low, high)
+
+	got, err := s.fetchAndMerge(context.Background())
+	if err != nil || ids(got) != "h/a" || low.fetches.Load() != 0 {
+		t.Fatalf("rules %v, error %v, fallback fetched %d times", got, err, low.fetches.Load())
+	}
+	high.yaml = ""
+	if got, err = s.fetchAndMerge(context.Background()); err != nil || ids(got) != "l/a" {
+		t.Fatalf("after failure: rules %v, error %v", got, err)
+	}
+	low.yaml = ""
+	if _, err = s.fetchAndMerge(context.Background()); err == nil {
+		t.Fatal("no error although all sources failed")
+	}
+}
+
+func TestLintErrorBlocksSync(t *testing.T) {
+	loop := rules(
+		"- {id: a, match: {type: exact, path: /a}, redirect: {to: /b}}\n",
+		"- {id: b, match: {type: exact, path: /b}, redirect: {to: /a}}\n")
+	_, err := build(t, twoSources(), loop, rules(rule("x", "exact", "/x"))).fetchAndMerge(context.Background())
+	var lintErr *LintError
+	if !errors.As(err, &lintErr) || lintErr.Source != "low" {
+		t.Errorf("error = %v", err)
+	}
+
+	// The loop only exists in the merged result.
+	_, err = build(t, twoSources(),
+		rules("- {id: a, match: {type: exact, path: /a}, redirect: {to: /b}}\n"),
+		rules("- {id: b, match: {type: exact, path: /b}, redirect: {to: /a}}\n")).fetchAndMerge(context.Background())
+	if !errors.As(err, &lintErr) || lintErr.Source != "merged" {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestPush(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   int
+		body     string
+		wantErr  bool
+		requests int32
+	}{
+		{"applied", 200, `{"status":"applied"}`, false, 1},
+		{"unchanged", 200, `{"status":"unchanged"}`, false, 1},
+		{"old redirector", 200, `{"status":"ok"}`, true, 1},
+		{"not a redirector", 200, `<html>`, true, 1},
+		{"redirect", 302, ``, true, 1},
+		{"wrong key", 401, `{"error":"unauthorized"}`, true, 1},
+		{"invalid rules", 422, `{"error":"invalid"}`, true, 1},
+		{"overloaded", 503, ``, true, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				body, _ := io.ReadAll(r.Body)
+				got, err := config.ParseRules(body)
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/config" || r.Header.Get("X-API-Key") != "key" ||
+					err != nil || ids(got) != "h/b l/a" {
+					t.Errorf("unexpected request %s %s: %v\n%s", r.Method, r.URL.Path, err, body)
+				}
+				w.Header().Set("Location", "/elsewhere")
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer target.Close()
+
+			cfg := twoSources(func(c *Config) {
+				c.Targets = []TargetConfig{{Name: "t", URL: target.URL, APIKey: "key", Timeout: time.Second}}
+			})
+			s := build(t, cfg, rules(rule("a", "exact", "/a")), rules(rule("b", "exact", "/b")))
+			if err := s.Sync(context.Background()); (err != nil) != tt.wantErr {
+				t.Errorf("error = %v", err)
+			}
+			if requests.Load() != tt.requests {
+				t.Errorf("%d requests, want %d", requests.Load(), tt.requests)
+			}
+			status := s.GetStatus()
+			if status.Targets[0].Healthy == tt.wantErr || (status.SyncErrors == 1) != tt.wantErr {
+				t.Errorf("status %+v", status)
+			}
+		})
+	}
+}
+
+func TestOutputFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.yaml")
+	cfg := twoSources(func(c *Config) { c.Output.File = &FileOutput{Path: path, Mode: 0o600} })
+	source := rules(`- {id: a, match: {type: exact, path: /a}, redirect: {to: "https://example.com/", body: "${HOME}"}}` + "\n")
+	s := build(t, cfg, source, rules(rule("b", "exact", "/b")))
+	if err := s.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v, error %v", info.Mode(), err)
+	}
+	got, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := got.Rules[1].Redirect.Body; body != "${HOME}" {
+		t.Errorf("remote text was expanded: %s", body)
+	}
+
+	if err := s.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(path)
+	if !os.SameFile(info, after) {
+		t.Error("unchanged file was replaced")
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(path)); len(entries) != 1 {
+		t.Errorf("left temporary files: %v", entries)
+	}
+}
+
+func TestRun_WatchTriggersFullSync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rules.yaml")
+	cfg := twoSources(func(c *Config) {
+		c.Output.File = &FileOutput{Path: path, Mode: 0o600}
+		c.Monitoring.Address = "off"
+		c.SyncInterval = time.Hour
+	})
+	watched := rules(rule("a", "exact", "/a"))
+	watched.updates = make(chan *config.Config)
+	s := build(t, cfg, watched, rules(rule("b", "exact", "/b")))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error)
+	go func() { done <- s.Run(ctx) }()
+	watched.updates <- nil // received only once the initial sync is done
+	deadline := time.Now().Add(5 * time.Second)
+	for watched.fetches.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := watched.fetches.Load(); n != 2 {
+		t.Fatalf("%d fetches, want 2", n)
+	}
+	got, err := config.Load(path)
+	if err != nil || ids(got) != "h/b l/a" {
+		t.Errorf("rules %v, error %v", got, err)
+	}
+}
+
+const testSecret = "0123456789abcdef"
+
+func sign(secret, body string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(body)
+	mac.Write([]byte(body))
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func TestWebhookHandler_ValidGitHubSignature(t *testing.T) {
-	secret := "test-webhook-secret"
-	body := []byte(`{"ref":"refs/heads/main"}`)
-	sig := computeGitHubSignature(secret, body)
-
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{ConflictResolution: "error"},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "source1", Priority: 10},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "source1",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/test"}},
-					},
-				},
-			},
-		},
+func TestWebhook(t *testing.T) {
+	body := `{"ref":"refs/heads/main"}`
+	github := func(sig string) map[string]string {
+		return map[string]string{"X-GitHub-Event": "push", "X-Hub-Signature-256": sig}
 	}
-
-	handler := NewWebhookHandler(s, secret)
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-GitHub-Event", "push")
-	req.Header.Set("X-Hub-Signature-256", sig)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestWebhookHandler_InvalidGitHubSignature(t *testing.T) {
-	secret := "test-webhook-secret"
-	body := []byte(`{"ref":"refs/heads/main"}`)
-
-	handler := NewWebhookHandler(&Syncer{cfg: &Config{}}, secret)
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-GitHub-Event", "push")
-	req.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("Expected 403, got %d", w.Code)
-	}
-}
-
-func TestWebhookHandler_MissingGitHubSignature(t *testing.T) {
-	secret := "test-webhook-secret"
-	body := []byte(`{"ref":"refs/heads/main"}`)
-
-	handler := NewWebhookHandler(&Syncer{cfg: &Config{}}, secret)
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-GitHub-Event", "push")
-	// No X-Hub-Signature-256 header
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("Expected 403, got %d", w.Code)
-	}
-}
-
-func TestWebhookHandler_ValidGitLabToken(t *testing.T) {
-	secret := "test-gitlab-token"
-	body := []byte(`{"object_kind":"push"}`)
-
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{ConflictResolution: "error"},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "source1", Priority: 10},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "source1",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/test"}},
-					},
-				},
-			},
-		},
-	}
-
-	handler := NewWebhookHandler(s, secret)
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-Gitlab-Event", "Push Hook")
-	req.Header.Set("X-Gitlab-Token", secret)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestWebhookHandler_InvalidGitLabToken(t *testing.T) {
-	secret := "test-gitlab-token"
-	body := []byte(`{"object_kind":"push"}`)
-
-	handler := NewWebhookHandler(&Syncer{cfg: &Config{}}, secret)
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-Gitlab-Event", "Push Hook")
-	req.Header.Set("X-Gitlab-Token", "wrong-token")
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Errorf("Expected 403, got %d", w.Code)
-	}
-}
-
-func TestWebhookHandler_NoSecretSkipsValidation(t *testing.T) {
-	body := []byte(`{"ref":"refs/heads/main"}`)
-
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{ConflictResolution: "error"},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "source1", Priority: 10},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name: "source1",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/test"}},
-					},
-				},
-			},
-		},
-	}
-
-	// No secret configured - validation should be skipped
-	handler := NewWebhookHandler(s, "")
-
-	req := httptest.NewRequest(http.MethodPost, "/webhook", bytes.NewReader(body))
-	req.Header.Set("X-GitHub-Event", "push")
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Errorf("Expected 200 when no secret configured, got %d: %s", w.Code, w.Body.String())
-	}
-}
-
-func TestWebhookHandler_MethodNotAllowed(t *testing.T) {
-	handler := NewWebhookHandler(&Syncer{cfg: &Config{}}, "secret")
-
-	req := httptest.NewRequest(http.MethodGet, "/webhook", nil)
-	w := httptest.NewRecorder()
-
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusMethodNotAllowed {
-		t.Errorf("Expected 405, got %d", w.Code)
-	}
-}
-
-func TestValidateGitHubSignature(t *testing.T) {
-	secret := "my-secret"
-	body := []byte("test payload")
-
-	tests := []struct {
-		name      string
-		signature string
-		wantErr   bool
-	}{
-		{
-			name:      "valid signature",
-			signature: computeGitHubSignature(secret, body),
-			wantErr:   false,
-		},
-		{
-			name:      "empty signature",
-			signature: "",
-			wantErr:   true,
-		},
-		{
-			name:      "missing prefix",
-			signature: "abc123",
-			wantErr:   true,
-		},
-		{
-			name:      "invalid hex",
-			signature: "sha256=zzzz",
-			wantErr:   true,
-		},
-		{
-			name:      "wrong signature",
-			signature: "sha256=" + hex.EncodeToString([]byte("wrong")),
-			wantErr:   true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateGitHubSignature(secret, tt.signature, body)
-			if tt.wantErr && err == nil {
-				t.Error("expected error, got nil")
-			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("unexpected error: %v", err)
-			}
-		})
-	}
-}
-
-func TestValidateGitLabToken(t *testing.T) {
-	secret := "my-gitlab-token"
-
 	tests := []struct {
 		name    string
-		token   string
-		wantErr bool
+		method  string
+		secret  string
+		headers map[string]string
+		status  int
+		syncs   int
 	}{
-		{
-			name:    "valid token",
-			token:   secret,
-			wantErr: false,
-		},
-		{
-			name:    "empty token",
-			token:   "",
-			wantErr: true,
-		},
-		{
-			name:    "wrong token",
-			token:   "wrong-token",
-			wantErr: true,
-		},
+		{"github", "POST", testSecret, github(sign(testSecret, body)), 200, 1},
+		{"gitlab", "POST", testSecret, map[string]string{"X-Gitlab-Event": "Push Hook", "X-Gitlab-Token": testSecret}, 200, 1},
+		{"github ping", "POST", testSecret, map[string]string{"X-GitHub-Event": "ping", "X-Hub-Signature-256": sign(testSecret, body)}, 200, 0},
+		{"unsigned ping", "POST", testSecret, map[string]string{"X-GitHub-Event": "ping"}, 403, 0},
+		{"wrong signature", "POST", testSecret, github(sign("other", body)), 403, 0},
+		{"signature of another body", "POST", testSecret, github(sign(testSecret, body+" ")), 403, 0},
+		{"no signature", "POST", testSecret, github(""), 403, 0},
+		{"signature without scheme", "POST", testSecret, github(strings.TrimPrefix(sign(testSecret, body), "sha256=")), 403, 0},
+		{"wrong token", "POST", testSecret, map[string]string{"X-Gitlab-Token": "wrong"}, 403, 0},
+		{"wrong signature with right token", "POST", testSecret, map[string]string{"X-Hub-Signature-256": "sha256=00", "X-Gitlab-Token": testSecret}, 403, 0},
+		{"no headers", "POST", testSecret, nil, 403, 0},
+		{"no secret configured", "POST", "", github(sign("", body)), 403, 0},
+		{"GET", "GET", testSecret, github(sign(testSecret, body)), 405, 0},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateGitLabToken(secret, tt.token)
-			if tt.wantErr && err == nil {
-				t.Error("expected error, got nil")
+			syncs := 0
+			h := &webhookHandler{secret: []byte(tt.secret), sync: func(context.Context) error { syncs++; return nil }, health: func() string { return "healthy" }}
+			req := httptest.NewRequest(tt.method, "/webhook", strings.NewReader(body))
+			for k, v := range tt.headers {
+				req.Header.Set(k, v)
 			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("unexpected error: %v", err)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tt.status || syncs != tt.syncs {
+				t.Errorf("status %d, %d syncs; want %d, %d", rec.Code, syncs, tt.status, tt.syncs)
 			}
 		})
 	}
 }
 
-func TestSyncer_NilConfigFromFetch(t *testing.T) {
-	s := &Syncer{
-		cfg: &Config{
-			Merge: MergeConfig{
-				ConflictResolution: "error",
-			},
-		},
-		sourceConfigs: []SourceConfig{
-			{Name: "nil-source", Priority: 10},
-			{Name: "good-source", Prefix: "good", Priority: 20},
-		},
-		sources: []providers.Source{
-			&mockSource{
-				name:   "nil-source",
-				config: nil, // Returns nil config with nil error
-				err:    nil,
-			},
-			&mockSource{
-				name: "good-source",
-				config: &config.Config{
-					Rules: []config.Rule{
-						{ID: "rule1", Match: config.Match{Path: "/test"}},
-					},
-				},
-			},
-		},
+func TestWebhook_BodyLimitAndSyncErrors(t *testing.T) {
+	var syncErr error
+	health := "degraded"
+	h := &webhookHandler{secret: []byte(testSecret), sync: func(context.Context) error { return syncErr }, health: func() string { return health }}
+	post := func(body io.Reader, sig string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/webhook", body)
+		req.Header.Set("X-Hub-Signature-256", sig)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post(bytes.NewReader(make([]byte, maxWebhookBody+1)), "sha256=00"); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("large body: %d", rec.Code)
 	}
 
-	cfg, err := s.fetchAndMerge(context.Background())
-	if err != nil {
-		t.Fatalf("fetchAndMerge should not fail, got: %v", err)
+	if rec := post(strings.NewReader("x"), sign(testSecret, "x")); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"degraded"`) {
+		t.Errorf("failed source: %d %s", rec.Code, rec.Body)
 	}
 
-	// Should have only the good source's rule
-	if len(cfg.Rules) != 1 {
-		t.Errorf("Expected 1 rule from good source, got %d", len(cfg.Rules))
+	syncErr = errors.New("internal detail")
+	if rec := post(strings.NewReader("x"), sign(testSecret, "x")); rec.Code != 500 || strings.Contains(rec.Body.String(), "detail") {
+		t.Errorf("failed sync: %d %s", rec.Code, rec.Body)
 	}
 
-	// Check report recorded the nil-source error
-	report := s.GetLastReport()
-	if report == nil {
-		t.Fatal("Expected merge report")
+	loop := rules("- {id: a, match: {type: exact, path: /a}, redirect: {to: /b}}\n",
+		"- {id: b, match: {type: exact, path: /b}, redirect: {to: /a}}\n")
+	_, syncErr = build(t, twoSources(), loop, loop).fetchAndMerge(context.Background())
+	rec := post(strings.NewReader("x"), sign(testSecret, "x"))
+	var reply struct {
+		Status, Source string
+		Issues         []any
 	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil || rec.Code != 422 ||
+		reply.Status != "lint_failed" || reply.Source != "low" || len(reply.Issues) == 0 {
+		t.Errorf("lint error: %d %s", rec.Code, rec.Body)
+	}
+}
 
-	foundNilError := false
-	for _, src := range report.Sources {
-		if src.Name == "nil-source" && src.Error != "" {
-			foundNilError = true
+func TestMonitoring(t *testing.T) {
+	cfg := twoSources(func(c *Config) { c.Monitoring.Token = "token" })
+	h := build(t, cfg, &fakeSource{}, &fakeSource{}).monitoringHandler()
+	for _, tt := range []struct {
+		path, token string
+		status      int
+	}{
+		{"/health", "", 200},
+		{"/status", "", 401},
+		{"/metrics", "wrong", 401},
+		{"/status", "token", 200},
+		{"/metrics", "token", 200},
+	} {
+		req := httptest.NewRequest("GET", tt.path, nil)
+		if tt.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tt.status {
+			t.Errorf("%s with token %q: %d, want %d", tt.path, tt.token, rec.Code, tt.status)
 		}
 	}
-	if !foundNilError {
-		t.Error("Expected nil-source to have an error in the merge report")
+}
+
+func TestLoadConfig(t *testing.T) {
+	t.Setenv("SYNCER_TEST_KEY", "from-env")
+	load := func(yaml string) (*Config, error) {
+		path := filepath.Join(t.TempDir(), "syncer.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(path)
+	}
+	const source = "sources: [{type: file, config: {path: a.yaml}}, {type: file, enabled: false}]\n"
+
+	cfg, err := load(source + "targets: [{url: 'http://localhost:8081/', api_key: '${SYNCER_TEST_KEY}'}]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Sources) != 1 || cfg.Sources[0].Name != "file-0" || cfg.Targets[0].APIKey != "from-env" ||
+		cfg.Targets[0].URL != "http://localhost:8081" || cfg.Targets[0].Timeout == 0 {
+		t.Errorf("unexpected config %+v", cfg)
+	}
+
+	for _, tt := range []struct{ yaml, want string }{
+		{"sources: []", "no sources"},
+		{source + "webhook: {enabled: true}", "webhook.secret is required"},
+		{source + "webhook: {enabled: true, secret: short}", "at least 16"},
+		{source + "monitoring: {address: ':8083'}", "monitoring.token is required"},
+		{source + "webhook_secret: x", "webhook_secret"},
+		{source + "mode: best", "mode"},
+		{source + "merge: {conflict_resolution: last}", "conflict_resolution"},
+		{source + "merge: {validate_before_push: false}", "always validated"},
+		{source + "merge: {require_prefix: true}", "requires a prefix"},
+		{source + "targets: [{url: 'redirector:8081'}]", "http or https"},
+		{source + "targets: [{url: 'http://u:p@redirector'}]", "credentials"},
+		{"sources: [{name: a, type: file}, {name: a, type: file}]", "two sources"},
+	} {
+		if _, err := load(tt.yaml); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: error = %v, want %q", tt.yaml, err, tt.want)
+		}
+	}
+}
+
+func TestNew_ReportsBadSource(t *testing.T) {
+	for _, src := range []SourceConfig{
+		{Name: "x", Type: "nope"},
+		{Name: "x", Type: "s3", Config: map[string]any{"bucket": "b"}},
+	} {
+		cfg := DefaultConfig()
+		cfg.Sources = []SourceConfig{src}
+		if _, err := New(cfg, nil); err == nil || !strings.Contains(err.Error(), `source "x"`) {
+			t.Errorf("error = %v", err)
+		}
 	}
 }

@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"fmt"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -368,5 +370,52 @@ func TestCollector_LatencyBuckets(t *testing.T) {
 	}
 	if summary.LatencyBuckets[">=10ms"] != 1 {
 		t.Errorf("Expected 1 in >=10ms bucket, got %d", summary.LatencyBuckets[">=10ms"])
+	}
+}
+
+// Resetting under traffic used to crash the process with "sync: unlock of
+// unlocked mutex", which cannot be recovered.
+func TestCollector_ResetWhileRecording(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BufferSize: 10, SamplingRate: 1})
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+					c.Record(RequestRecord{Timestamp: time.Now(), Status: 200 + i%300, RuleID: fmt.Sprint(i % 50)})
+				}
+			}
+		}()
+	}
+	for i := 0; i < 2000; i++ {
+		c.Reset()
+		c.GetSummary()
+	}
+	close(done)
+	wg.Wait()
+}
+
+// /stats is polled by the TUI, so it has to be quick with many rules.
+func TestGetSummary_ManyRules(t *testing.T) {
+	c := NewCollector(Config{Enabled: true, BufferSize: 1})
+	for i := range 100000 {
+		c.updateRuleStats(strconv.Itoa(i), 1)
+	}
+	for range 3 {
+		c.updateRuleStats("777", 1)
+	}
+	start := time.Now()
+	top := c.GetSummary().TopRules
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v", took)
+	}
+	if len(top) != 10 || top[0].ID != "777" || top[0].Hits != 4 {
+		t.Errorf("top rules %+v", top)
 	}
 }

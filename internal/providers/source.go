@@ -14,7 +14,7 @@ import (
 // Implement this interface to add support for new configuration backends.
 //
 // Example implementations:
-//   - FileSource: Local filesystem (YAML, JSON, TOML)
+//   - FileSource: Local filesystem (YAML)
 //   - S3Source: AWS S3 buckets
 //   - GitHubSource: GitHub repositories
 //   - ConsulSource: HashiCorp Consul

@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -288,5 +289,25 @@ func TestRecordRateLimited(t *testing.T) {
 	`
 	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "redirector_rate_limited_total"); err != nil {
 		t.Errorf("Rate limited metric mismatch: %v", err)
+	}
+}
+
+func TestRecordRequest_BoundedMethodLabel(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	m := New(registry)
+	m.RecordRequest("GET", 301, "r", 0.001, 0)
+	for i := 0; i < 200; i++ {
+		m.RecordRequest(fmt.Sprintf("BOGUS%d", i), 404, "", 0.001, 0)
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if name := f.GetName(); name == "redirector_requests_total" || name == "redirector_request_duration_seconds" {
+			if n := len(f.GetMetric()); n != 2 {
+				t.Errorf("%s has %d series, want 2", name, n)
+			}
+		}
 	}
 }

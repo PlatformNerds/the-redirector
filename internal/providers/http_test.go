@@ -2,9 +2,12 @@ package providers
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestNewHTTPSource(t *testing.T) {
@@ -92,8 +95,8 @@ func TestNewHTTPSource(t *testing.T) {
 			wantErr: false,
 			check: func(t *testing.T, s Source) {
 				h, _ := s.(*HTTPSource)
-				if h.timeout.Seconds() != 10 {
-					t.Errorf("timeout = %v, want 10s", h.timeout)
+				if h.client.Timeout.Seconds() != 10 {
+					t.Errorf("timeout = %v, want 10s", h.client.Timeout)
 				}
 			},
 		},
@@ -138,8 +141,8 @@ func TestHTTPSource_SupportsWatch(t *testing.T) {
 	source, _ := NewHTTPSource(map[string]interface{}{
 		"url": "https://example.com/config.yaml",
 	})
-	if source.SupportsWatch() {
-		t.Error("SupportsWatch() = true, want false")
+	if !source.SupportsWatch() {
+		t.Error("SupportsWatch() = false, want true")
 	}
 }
 
@@ -245,8 +248,8 @@ func TestHTTPSource_Fetch(t *testing.T) {
 	}
 
 	// Verify ETag was stored
-	if source.lastETag != `"abc123"` {
-		t.Errorf("lastETag = %q, want %q", source.lastETag, `"abc123"`)
+	if source.cache.etag != `"abc123"` {
+		t.Errorf("lastETag = %q, want %q", source.cache.etag, `"abc123"`)
 	}
 }
 
@@ -330,32 +333,54 @@ func TestHTTPSource_Fetch_WithCustomHeaders(t *testing.T) {
 	}
 }
 
-func TestHTTPSource_Fetch_NotModified(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == `"etag1"` {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		_, _ = w.Write([]byte(validTestConfig))
-	}))
-	defer server.Close()
-
-	source := &HTTPSource{
-		url:      server.URL,
-		lastETag: `"etag1"`,
-		client:   server.Client(),
-		options:  DefaultSourceOptions(),
-	}
-
-	_, err := source.Fetch(context.Background())
-	if err == nil {
-		t.Error("expected error for not modified response")
-	}
-}
-
 func TestHTTPSource_Close(t *testing.T) {
 	source := &HTTPSource{}
 	if err := source.Close(); err != nil {
 		t.Errorf("Close() error = %v", err)
 	}
+}
+
+// poll_interval has to work, and must not cause a sync at every poll if the
+// server sends no ETag.
+func TestHTTPSource_WatchReportsChangesOnly(t *testing.T) {
+	const rules = "rules: [{id: %s, match: {path: /x}, redirect: {to: https://example.com/}}]"
+	var id atomic.Value
+	var polls atomic.Int32
+	id.Store("a")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		polls.Add(1)
+		fmt.Fprintf(w, rules, id.Load())
+	}))
+	defer srv.Close()
+
+	source := newTestSource(t, "http", map[string]any{"url": srv.URL, "poll_interval": "5ms"})
+	if !source.SupportsWatch() {
+		t.Fatal("poll_interval has no effect")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	updates, err := source.Watch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case cfg := <-updates:
+			if cfg.Rules[0].ID != want {
+				t.Errorf("got %s, want %s", cfg.Rules[0].ID, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no update for %s", want)
+		}
+	}
+	expect("a")
+	for start := polls.Load(); polls.Load() < start+5; {
+		time.Sleep(time.Millisecond)
+	}
+	if len(updates) > 0 {
+		t.Error("update without a change")
+	}
+	id.Store("b")
+	expect("b")
 }

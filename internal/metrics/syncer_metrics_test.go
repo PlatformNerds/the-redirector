@@ -1,16 +1,15 @@
 package metrics
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestNewSyncerMetrics(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSyncerMetrics(registry)
+	m := NewSyncerMetrics()
 
 	if m == nil {
 		t.Fatal("NewSyncerMetrics returned nil")
@@ -35,7 +34,7 @@ func TestNewSyncerMetrics(t *testing.T) {
 	}
 
 	// Verify standard collectors are registered
-	families, err := registry.Gather()
+	families, err := m.Gatherer.Gather()
 	if err != nil {
 		t.Fatalf("Failed to gather metrics: %v", err)
 	}
@@ -53,8 +52,7 @@ func TestNewSyncerMetrics(t *testing.T) {
 }
 
 func TestRecordSync(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSyncerMetrics(registry)
+	m := NewSyncerMetrics()
 
 	m.RecordSync(true, 1.5)
 	m.RecordSync(false, 0.5)
@@ -66,7 +64,7 @@ func TestRecordSync(t *testing.T) {
 		redirector_sync_sync_total{status="failure"} 1
 		redirector_sync_sync_total{status="success"} 2
 	`
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "redirector_sync_sync_total"); err != nil {
+	if err := testutil.GatherAndCompare(m.Gatherer, strings.NewReader(expected), "redirector_sync_sync_total"); err != nil {
 		t.Errorf("Sync total metric mismatch: %v", err)
 	}
 
@@ -76,18 +74,17 @@ func TestRecordSync(t *testing.T) {
 		# TYPE redirector_sync_last_sync_success gauge
 		redirector_sync_last_sync_success 1
 	`
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(expectedSuccess), "redirector_sync_last_sync_success"); err != nil {
+	if err := testutil.GatherAndCompare(m.Gatherer, strings.NewReader(expectedSuccess), "redirector_sync_last_sync_success"); err != nil {
 		t.Errorf("Last sync success metric mismatch: %v", err)
 	}
 }
 
 func TestRecordFetch(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSyncerMetrics(registry)
+	m := NewSyncerMetrics()
 
-	m.RecordFetch("github-primary", true, 0.5)
-	m.RecordFetch("github-primary", false, 1.0)
-	m.RecordFetch("s3-backup", true, 0.3)
+	m.RecordFetch("github-primary", nil, 0.5)
+	m.RecordFetch("github-primary", errors.New("x"), 1.0)
+	m.RecordFetch("s3-backup", nil, 0.3)
 
 	expected := `
 		# HELP redirector_sync_fetch_total Total number of source fetch operations
@@ -96,14 +93,13 @@ func TestRecordFetch(t *testing.T) {
 		redirector_sync_fetch_total{source="github-primary",status="success"} 1
 		redirector_sync_fetch_total{source="s3-backup",status="success"} 1
 	`
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "redirector_sync_fetch_total"); err != nil {
+	if err := testutil.GatherAndCompare(m.Gatherer, strings.NewReader(expected), "redirector_sync_fetch_total"); err != nil {
 		t.Errorf("Fetch total metric mismatch: %v", err)
 	}
 }
 
 func TestRecordPush(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSyncerMetrics(registry)
+	m := NewSyncerMetrics()
 
 	m.RecordPush("redirector-1", true, 0.1)
 	m.RecordPush("redirector-2", false, 5.0)
@@ -114,14 +110,13 @@ func TestRecordPush(t *testing.T) {
 		redirector_sync_push_total{status="success",target="redirector-1"} 1
 		redirector_sync_push_total{status="failure",target="redirector-2"} 1
 	`
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "redirector_sync_push_total"); err != nil {
+	if err := testutil.GatherAndCompare(m.Gatherer, strings.NewReader(expected), "redirector_sync_push_total"); err != nil {
 		t.Errorf("Push total metric mismatch: %v", err)
 	}
 }
 
 func TestRecordLintError(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	m := NewSyncerMetrics(registry)
+	m := NewSyncerMetrics()
 
 	m.RecordLintError("github-primary")
 	m.RecordLintError("github-primary")
@@ -133,7 +128,7 @@ func TestRecordLintError(t *testing.T) {
 		redirector_sync_lint_errors_total{source="github-primary"} 2
 		redirector_sync_lint_errors_total{source="s3-backup"} 1
 	`
-	if err := testutil.GatherAndCompare(registry, strings.NewReader(expected), "redirector_sync_lint_errors_total"); err != nil {
+	if err := testutil.GatherAndCompare(m.Gatherer, strings.NewReader(expected), "redirector_sync_lint_errors_total"); err != nil {
 		t.Errorf("Lint errors metric mismatch: %v", err)
 	}
 }

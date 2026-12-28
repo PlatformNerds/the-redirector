@@ -1,0 +1,12 @@
+# Bulk migration of old URLs
+# Format: origin,destination[,status][,options...]
+# The default status is 301.
+
+/page1.html,https://example.com/pages/1
+/page2.html,https://example.com/pages/2
+/page3.html,https://example.com/pages/3
+/products/item-a.php,https://shop.example.com/item-a
+/products/item-b.php,https://shop.example.com/item-b
+/news/2020/article1,https://blog.example.com/2020/article1
+/news/2020/article2,https://blog.example.com/2020/article2
+/news/2021/article1,https://blog.example.com/2021/article1

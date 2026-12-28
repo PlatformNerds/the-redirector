@@ -2,177 +2,155 @@
 
 ## Docker
 
-```dockerfile
-FROM golang:1.25-alpine AS builder
-WORKDIR /app
-COPY . .
-RUN go build -o redirector ./cmd/redirector
-
-FROM alpine:latest
-COPY --from=builder /app/redirector /usr/local/bin/
-COPY config.yaml /etc/redirector/
-EXPOSE 8080 8081
-CMD ["redirector", "--config", "/etc/redirector/config.yaml"]
-```
+Images for `linux/amd64` and `linux/arm64` contain `redirector` and
+`redirector-sync`:
 
 ```bash
-docker build -t the-redirector .
-docker run -p 8080:8080 -p 8081:8081 the-redirector
+docker run -p 8080:8080 \
+  -v "$(pwd)/config.yaml:/etc/redirector/config.yaml:ro" \
+  ghcr.io/platformnerds/the-redirector:1.0.0
 ```
 
-### Multi-Binary Image
+The container runs as user 1000, which must be able to read the file. To pick up
+changes without a restart, mount the directory instead of the file: a mounted
+file does not change when an editor replaces the original.
 
-To include all three binaries:
-
-```dockerfile
-FROM golang:1.25-alpine AS builder
-WORKDIR /app
-COPY . .
-RUN go build -o redirector ./cmd/redirector && \
-    go build -o redirector-sync ./cmd/redirector-sync && \
-    go build -o redirector-tui ./cmd/redirector-tui
-
-FROM alpine:latest
-COPY --from=builder /app/redirector /usr/local/bin/
-COPY --from=builder /app/redirector-sync /usr/local/bin/
-COPY --from=builder /app/redirector-tui /usr/local/bin/
-COPY config.yaml /etc/redirector/
-EXPOSE 8080 8081
-CMD ["redirector", "--config", "/etc/redirector/config.yaml"]
-```
-
----
-
-## Kubernetes
-
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: redirector
-spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: redirector
-  template:
-    metadata:
-      labels:
-        app: redirector
-    spec:
-      containers:
-      - name: redirector
-        image: ghcr.io/your-org/the-redirector:latest
-        ports:
-        - containerPort: 8080
-          name: http
-        - containerPort: 8081
-          name: management
-        livenessProbe:
-          httpGet:
-            path: /health
-            port: management
-          initialDelaySeconds: 5
-        readinessProbe:
-          httpGet:
-            path: /ready
-            port: management
-        resources:
-          requests:
-            cpu: 100m
-            memory: 64Mi
-          limits:
-            cpu: 1000m
-            memory: 256Mi
-        volumeMounts:
-        - name: config
-          mountPath: /etc/redirector
-      volumes:
-      - name: config
-        configMap:
-          name: redirector-config
-```
-
-### Service
-
-```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: redirector
-spec:
-  selector:
-    app: redirector
-  ports:
-  - name: http
-    port: 80
-    targetPort: http
-  - name: management
-    port: 8081
-    targetPort: management
-```
-
-### ConfigMap
-
-```bash
-kubectl create configmap redirector-config --from-file=config.yaml
-```
-
----
-
-## Performance Tuning
-
-### Server Settings
+The management API listens on `127.0.0.1` inside the container, where the health
+check uses it. To publish it, configure an address and authentication:
 
 ```yaml
 server:
   port: 8080
   management_port: 8081
+  management_address: 0.0.0.0
+auth:
+  enabled: true
+  api_keys:
+    - name: admin
+      key: ${ADMIN_API_KEY}
+      permissions: [admin]
+rules: []
+```
+
+```bash
+docker run -p 8080:8080 -p 127.0.0.1:8081:8081 -e ADMIN_API_KEY \
+  -v "$(pwd)/config.yaml:/etc/redirector/config.yaml:ro" \
+  ghcr.io/platformnerds/the-redirector:1.0.0
+```
+
+The syncer is in the same image:
+
+```bash
+docker run --entrypoint redirector-sync \
+  -e HEALTHCHECK_URL=http://127.0.0.1:8083/health \
+  -v "$(pwd)/syncer.yaml:/etc/redirector/syncer.yaml:ro" \
+  ghcr.io/platformnerds/the-redirector:1.0.0 -config /etc/redirector/syncer.yaml
+```
+
+The health check of the image requests `HEALTHCHECK_URL`, by default
+`http://127.0.0.1:8081/health`. Change it together with `server.management_port`.
+
+## Kubernetes with Helm
+
+```bash
+helm install redirector oci://ghcr.io/platformnerds/charts/the-redirector \
+  --version 1.0.0 --values values.yaml
+```
+
+`config` in the values is the configuration file itself, with the names from
+[CONFIGURATION.md](CONFIGURATION.md):
+
+```yaml
+# values.yaml
+config:
+  server:
+    trusted_proxies: ["10.0.0.0/8"]   # the ingress controller
+  rules:
+    - id: docs
+      match: {type: prefix, path: /docs/}
+      redirect: {to: https://docs.example.com/, preserve_path: true}
+```
+
+Pods restart when these values change.
+
+**Management API.** It listens on `127.0.0.1` in each pod, and `kubectl
+port-forward` reaches it there. The probes use a separate port that serves
+nothing else. To expose the API in the cluster:
+
+```yaml
+managementService:
+  enabled: true
+envFrom:
+  - secretRef:
+      name: redirector-keys      # has DEPLOY_API_KEY and METRICS_API_KEY
+networkPolicy:
+  managementFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+serviceMonitor:
+  enabled: true
+  apiKeySecret: {name: prometheus-redirector-key, key: token}
+config:
+  auth:
+    enabled: true
+    api_keys:
+      - {name: deploy, key: "${DEPLOY_API_KEY}", permissions: [reload, read]}
+      - {name: metrics, key: "${METRICS_API_KEY}", permissions: ["stats:read"]}
+  rules:
+    - /old -> https://example.com/new
+```
+
+Installing fails if the service is enabled without authentication, or if a key is
+written into `config`, which ends up in a ConfigMap.
+
+**Several replicas.** Pushing rules to a Service updates only one of its pods. Put
+the rules in the values, or in a ConfigMap named by `existingConfigMap`. To use
+`redirector-sync` with several replicas, run it as a sidecar that writes a file; see
+[ARCHITECTURE.md](ARCHITECTURE.md#deployment-patterns). The chart has no setting for
+sidecars, so this needs manifests of your own.
+
+**NetworkPolicy.** Redirect traffic and probes are open; the management port is
+only open to `networkPolicy.managementFrom`. This needs a network plugin that
+enforces policies.
+
+## Behind a proxy or load balancer
+
+List its addresses, or all visitors share one rate limit and one address in the
+statistics:
+
+```yaml
+server:
+  trusted_proxies: ["10.0.0.0/8"]
+```
+
+This also removes the default limit of 1000 connections per address, which a proxy
+that connects for all visitors could reach. Without `trusted_proxies`, set
+`max_connections_per_ip` if many clients share an address.
+
+Only list proxies that you run. A client in one of these ranges can claim any
+address.
+
+## Shutdown
+
+On `SIGTERM`, `/ready` answers 503 for `server.drain_delay` (5 seconds) while
+requests are still served. Set it higher than your load balancer needs to notice,
+and the termination grace period higher than that. A second signal stops at once.
+
+## Tuning
+
+```yaml
+server:
   read_timeout: 5s
   write_timeout: 5s
   idle_timeout: 120s
   max_connections: 100000
-```
-
-### Stats Impact
-
-Stats collection is **disabled by default** for maximum performance. When enabled:
-
-- Atomic counters add ~10ns per request
-- Ring buffer adds ~50ns per request (with sampling, less)
-- Use `sampling_rate: 0.01` for 1% sampling on high-traffic deployments
-
-```yaml
 stats:
   enabled: true
-  buffer_size: 1000
-  sampling_rate: 0.01  # Sample 1% of requests
+  sampling_rate: 0.01  # record 1% of requests
 ```
 
-### Logging
+Statistics are off by default. Logs go to standard error as JSON; to write a file
+with rotation as well, see `logging` in [CONFIGURATION.md](CONFIGURATION.md).
 
-Structured JSON logging with automatic rotation:
-
-```yaml
-logging:
-  level: info          # debug, info, warn, error
-  format: json         # json or console
-  file:
-    path: /var/log/redirector/redirector.log
-    max_size_mb: 100   # Rotate at 100MB
-    max_backups: 5     # Keep 5 old files
-    max_age_days: 30   # Delete after 30 days
-    compress: true     # Gzip rotated files
-```
-
-### Signal Handling
-
-| Signal | Action |
-|--------|--------|
-| `SIGHUP` | Trigger config reload |
-| `SIGINT` / `SIGTERM` | Graceful shutdown |
-
----
-
-For full configuration reference, see [CONFIGURATION.md](CONFIGURATION.md).
-For load testing methodology and results, see [LOAD_TESTING.md](LOAD_TESTING.md) and [PERFORMANCE.md](PERFORMANCE.md).
+For measuring, see [PERFORMANCE.md](PERFORMANCE.md).

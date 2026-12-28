@@ -12,6 +12,7 @@ type AuditEventType string
 const (
 	AuditEventConfigLoaded   AuditEventType = "config_loaded"
 	AuditEventConfigReloaded AuditEventType = "config_reloaded"
+	AuditEventConfigPushed   AuditEventType = "config_pushed"
 	AuditEventConfigRollback AuditEventType = "config_rollback"
 	AuditEventAuthSuccess    AuditEventType = "auth_success"
 	AuditEventAuthFailure    AuditEventType = "auth_failure"

@@ -21,37 +21,20 @@ Your release is named {{ .Release.Name }}.
   echo "Visit http://127.0.0.1:{{ .Values.service.port }} to use the redirector"
 {{- end }}
 
-2. Access the management API:
-  kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "the-redirector.fullname" . }}-management {{ .Values.managementService.port }}:{{ .Values.managementService.port }}
-
-  # Health check
-  curl http://127.0.0.1:{{ .Values.managementService.port }}/health
-
-  # View configuration
-  curl http://127.0.0.1:{{ .Values.managementService.port }}/config
-
-  # View metrics
-  curl http://127.0.0.1:{{ .Values.managementService.port }}/metrics
-
-3. Configuration:
-{{- if .Values.config.existingConfigMap }}
-   Using existing ConfigMap: {{ .Values.config.existingConfigMap }}
-{{- else if .Values.config.inline }}
-   Using inline configuration from values.yaml
+2. Access the management API, which listens on 127.0.0.1 in each pod
+{{- if .Values.managementService.enabled }}
+   and on the service {{ include "the-redirector.fullname" . }}-management
+{{- end }}:
+  kubectl port-forward --namespace {{ .Release.Namespace }} deploy/{{ include "the-redirector.fullname" . }} {{ .Values.config.server.management_port }}
+{{- if (.Values.config.auth).enabled }}
+  curl -H "X-API-Key: $API_KEY" http://127.0.0.1:{{ .Values.config.server.management_port }}/api/v1/config
 {{- else }}
-   Using configuration generated from values.yaml
+  curl http://127.0.0.1:{{ .Values.config.server.management_port }}/api/v1/config
 {{- end }}
+{{- if not (or .Values.config.rules .Values.existingConfigMap) }}
 
-{{- if .Values.config.auth.enabled }}
-
-4. Authentication is ENABLED:
-{{- if .Values.config.auth.apiKeys }}
-   - API Key authentication configured
-{{- end }}
-{{- if .Values.config.auth.jwt.enabled }}
-   - JWT authentication configured
-{{- end }}
-   Management API endpoints require authentication.
+No redirect rules are configured yet, so nothing is redirected. Set
+config.rules.
 {{- end }}
 
 For more information, visit: https://github.com/PlatformNerds/the-redirector

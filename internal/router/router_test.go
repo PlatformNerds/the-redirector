@@ -853,3 +853,70 @@ func BenchmarkRouter_RegexMatch_Allocs(b *testing.B) {
 		r.Match("", "/product/12345")
 	}
 }
+
+func matchID(t *testing.T, rules []config.Rule, host, path string) string {
+	t.Helper()
+	for i := range rules {
+		rules[i].Redirect = config.Redirect{To: "https://x.example/", Status: 301}
+	}
+	c := &config.Config{Rules: rules}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(c.Rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rule, _ := r.Match(host, path); rule != nil {
+		return rule.ID
+	}
+	return ""
+}
+
+func TestRouter_PriorityAndTieBreak(t *testing.T) {
+	exact := func(id, path string, prio int) config.Rule {
+		return config.Rule{ID: id, Priority: prio, Match: config.Match{Type: config.MatchTypeExact, Path: path}}
+	}
+	prefix := func(id, path string, prio int) config.Rule {
+		return config.Rule{ID: id, Priority: prio, Match: config.Match{Type: config.MatchTypePrefix, Path: path}}
+	}
+	glob := func(id, pattern string, prio int) config.Rule {
+		return config.Rule{ID: id, Priority: prio, Match: config.Match{Type: config.MatchTypeGlob, Pattern: pattern}}
+	}
+	regex := func(id, pattern string, prio int) config.Rule {
+		return config.Rule{ID: id, Priority: prio, Match: config.Match{Type: config.MatchTypeRegex, Pattern: pattern}}
+	}
+	host := func(h string, r config.Rule) config.Rule { r.Match.Host = h; return r }
+
+	for _, tc := range []struct {
+		name  string
+		rules []config.Rule
+		host  string
+		path  string
+		want  string
+	}{
+		{"glob priority beats exact", []config.Rule{exact("e", "/api/x", 0), glob("maint", "/api/**", 1000)}, "", "/api/x", "maint"},
+		{"glob priority beats prefix", []config.Rule{prefix("p", "/api/", 5), glob("g", "/api/**", 6)}, "", "/api/x", "g"},
+		{"prefix priority beats exact", []config.Rule{exact("e", "/a", 0), prefix("p", "/a", 1)}, "", "/a", "p"},
+		{"highest duplicate exact wins", []config.Rule{exact("low", "/a", 1), exact("high", "/a", 2)}, "", "/a", "high"},
+		{"first duplicate exact wins a tie", []config.Rule{exact("one", "/a", 0), exact("two", "/a", 0)}, "", "/a", "one"},
+		{"priority beats prefix length", []config.Rule{prefix("long", "/a/b/", 0), prefix("short", "/a/", 1)}, "", "/a/b/c", "short"},
+		{"tie: exact, prefix, regex, glob", []config.Rule{glob("g", "/a", 0), regex("r", "^/a$", 0), prefix("p", "/a", 0), exact("e", "/a", 0)}, "", "/a", "e"},
+		{"tie: regex before glob", []config.Rule{glob("g", "/a", 0), regex("r", "^/a$", 0)}, "", "/a", "r"},
+		{"tie: longer prefix, mixed types between", []config.Rule{prefix("short", "/a/", 0), exact("x", "/zz", 0), glob("g", "/q", 0), prefix("long", "/a/b/", 0)}, "", "/a/b/c", "long"},
+		{"tie: host-specific first", []config.Rule{prefix("any", "/a/b/", 0), host("h.example", prefix("host", "/", 0))}, "h.example", "/a/b/c", "host"},
+		{"tie: config order", []config.Rule{regex("r1", "^/a", 0), regex("r2", "^/a/b", 0)}, "", "/a/b", "r1"},
+		{"host priority loses to higher any-host", []config.Rule{exact("any", "/a", 5), host("h.example", exact("host", "/a", 1))}, "h.example", "/a", "any"},
+		{"host with port", []config.Rule{host("h.example", exact("host", "/a", 0))}, "h.example:8443", "/a", "host"},
+		{"host case and trailing dot", []config.Rule{host("H.example", prefix("host", "/a", 0))}, "h.EXAMPLE.:80", "/a", "host"},
+		{"boundary: sibling", []config.Rule{prefix("p", "/old", 0)}, "", "/older", ""},
+		{"boundary: authority trick", []config.Rule{prefix("p", "/old", 0)}, "", "/old@evil.com/x", ""},
+		{"boundary: child", []config.Rule{prefix("p", "/old", 0)}, "", "/old/x", "p"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := matchID(t, tc.rules, tc.host, tc.path); got != tc.want {
+				t.Errorf("matched %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

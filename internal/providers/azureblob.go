@@ -5,7 +5,6 @@ package providers
 import (
 	"context"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -52,57 +51,28 @@ type AzureBlobSourceConfig struct {
 
 // AzureBlobSource fetches configuration from Azure Blob Storage.
 type AzureBlobSource struct {
-	cfg      AzureBlobSourceConfig
-	client   *azblob.Client
-	lastETag string
-	mu       sync.RWMutex
-	stopCh   chan struct{}
-	options  SourceOptions
+	cfg       AzureBlobSourceConfig
+	client    *azblob.Client
+	lastETag  string
+	mu        sync.RWMutex
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	options   SourceOptions
 }
 
 // NewAzureBlobSourceFromMap creates a new Azure Blob source from a config map.
 func NewAzureBlobSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	storageAccount, _ := cfg["storage_account"].(string)
-	container, ok := cfg["container"].(string)
-	if !ok || container == "" {
-		return nil, fmt.Errorf("azureblob source requires 'container'")
+	c := AzureBlobSourceConfig{}
+	if err := decodeConfig("azureblob", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	blobName, ok := cfg["blob_name"].(string)
-	if !ok || blobName == "" {
-		return nil, fmt.Errorf("azureblob source requires 'blob_name'")
+	if err := required("azureblob", "container", c.Container); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := AzureBlobSourceConfig{
-		StorageAccount: storageAccount,
-		Container:      container,
-		BlobName:       blobName,
-		PollInterval:   5 * time.Minute,
+	if err := required("azureblob", "blob_name", c.BlobName); err != nil {
+		return nil, err
 	}
-
-	if connStr, ok := cfg["connection_string"].(string); ok {
-		sourceCfg.ConnectionString = connStr
-	}
-
-	if accountKey, ok := cfg["account_key"].(string); ok {
-		sourceCfg.AccountKey = accountKey
-	}
-
-	if sasToken, ok := cfg["sas_token"].(string); ok {
-		sourceCfg.SASToken = sasToken
-	}
-
-	if useDefault, ok := cfg["use_default_credential"].(bool); ok {
-		sourceCfg.UseDefaultCredential = useDefault
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	return NewAzureBlobSource(context.Background(), sourceCfg)
+	return NewAzureBlobSource(context.Background(), c)
 }
 
 // NewAzureBlobSource creates a new Azure Blob Storage configuration source.
@@ -130,7 +100,7 @@ func NewAzureBlobSource(ctx context.Context, cfg AzureBlobSourceConfig) (*AzureB
 	case cfg.ConnectionString != "":
 		client, err = azblob.NewClientFromConnectionString(cfg.ConnectionString, nil)
 		if err != nil {
-			return nil, fmt.Errorf("creating client from connection string: %w", err)
+			return nil, fmt.Errorf("creating client from connection string: %w", clean(err))
 		}
 
 	case cfg.SASToken != "":
@@ -140,7 +110,7 @@ func NewAzureBlobSource(ctx context.Context, cfg AzureBlobSourceConfig) (*AzureB
 		serviceURL := fmt.Sprintf("https://%s.blob.core.windows.net/?%s", cfg.StorageAccount, cfg.SASToken)
 		client, err = azblob.NewClientWithNoCredential(serviceURL, nil)
 		if err != nil {
-			return nil, fmt.Errorf("creating client with SAS token: %w", err)
+			return nil, fmt.Errorf("creating client with SAS token: %w", clean(err))
 		}
 
 	case cfg.AccountKey != "":
@@ -149,12 +119,12 @@ func NewAzureBlobSource(ctx context.Context, cfg AzureBlobSourceConfig) (*AzureB
 		}
 		cred, err := azblob.NewSharedKeyCredential(cfg.StorageAccount, cfg.AccountKey)
 		if err != nil {
-			return nil, fmt.Errorf("creating shared key credential: %w", err)
+			return nil, fmt.Errorf("creating shared key credential: %w", clean(err))
 		}
 		serviceURL := fmt.Sprintf("https://%s.blob.core.windows.net/", cfg.StorageAccount)
 		client, err = azblob.NewClientWithSharedKeyCredential(serviceURL, cred, nil)
 		if err != nil {
-			return nil, fmt.Errorf("creating client with shared key: %w", err)
+			return nil, fmt.Errorf("creating client with shared key: %w", clean(err))
 		}
 
 	case cfg.UseDefaultCredential:
@@ -163,12 +133,12 @@ func NewAzureBlobSource(ctx context.Context, cfg AzureBlobSourceConfig) (*AzureB
 		}
 		cred, err := azidentity.NewDefaultAzureCredential(nil)
 		if err != nil {
-			return nil, fmt.Errorf("creating default credential: %w", err)
+			return nil, fmt.Errorf("creating default credential: %w", clean(err))
 		}
 		serviceURL := fmt.Sprintf("https://%s.blob.core.windows.net/", cfg.StorageAccount)
 		client, err = azblob.NewClient(serviceURL, cred, nil)
 		if err != nil {
-			return nil, fmt.Errorf("creating client with default credential: %w", err)
+			return nil, fmt.Errorf("creating client with default credential: %w", clean(err))
 		}
 
 	default:
@@ -212,13 +182,13 @@ func (a *AzureBlobSource) Fetch(ctx context.Context) (*config.Config, error) {
 func (a *AzureBlobSource) download(ctx context.Context) ([]byte, string, error) {
 	resp, err := a.client.DownloadStream(ctx, a.cfg.Container, a.cfg.BlobName, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("downloading blob: %w", err)
+		return nil, "", fmt.Errorf("downloading blob: %w", clean(err))
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readLimited(resp.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading blob: %w", err)
+		return nil, "", fmt.Errorf("reading blob: %w", clean(err))
 	}
 
 	etag := ""
@@ -253,9 +223,9 @@ func (a *AzureBlobSource) Watch(ctx context.Context) (<-chan *config.Config, err
 			case <-a.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := a.hasChanged(ctx)
+				changed, err := bounded(ctx, a.hasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking Azure Blob for changes")
+					log.Error().Err(clean(err)).Msg("Error checking Azure Blob for changes")
 					continue
 				}
 
@@ -263,9 +233,9 @@ func (a *AzureBlobSource) Watch(ctx context.Context) (<-chan *config.Config, err
 					continue
 				}
 
-				cfg, err := a.Fetch(ctx)
+				cfg, err := bounded(ctx, a.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from Azure Blob")
+					log.Error().Err(clean(err)).Msg("Error fetching config from Azure Blob")
 					continue
 				}
 
@@ -294,7 +264,7 @@ func (a *AzureBlobSource) hasChanged(ctx context.Context) (bool, error) {
 	// Get blob properties without downloading content
 	resp, err := a.client.ServiceClient().NewContainerClient(a.cfg.Container).NewBlobClient(a.cfg.BlobName).GetProperties(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("getting blob properties: %w", err)
+		return false, fmt.Errorf("getting blob properties: %w", clean(err))
 	}
 
 	currentETag := ""
@@ -325,13 +295,13 @@ func (a *AzureBlobSource) SupportsWatch() bool {
 func (a *AzureBlobSource) Validate(ctx context.Context) error {
 	_, err := a.client.ServiceClient().NewContainerClient(a.cfg.Container).NewBlobClient(a.cfg.BlobName).GetProperties(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("validating Azure Blob access: %w", err)
+		return fmt.Errorf("validating Azure Blob access: %w", clean(err))
 	}
 	return nil
 }
 
 // Close releases any resources.
 func (a *AzureBlobSource) Close() error {
-	close(a.stopCh)
+	a.closeOnce.Do(func() { close(a.stopCh) })
 	return nil
 }

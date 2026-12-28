@@ -43,7 +43,7 @@ type SecretsManagerSourceConfig struct {
 	VersionStage string `yaml:"version_stage" json:"version_stage"`
 
 	// CacheTTL is how long to cache the secret before re-fetching (default: 5m)
-	// Set to 0 to disable caching
+	// A negative value disables caching
 	CacheTTL time.Duration `yaml:"cache_ttl" json:"cache_ttl"`
 
 	// PollInterval for checking changes (default: 5m)
@@ -61,51 +61,20 @@ type SecretsManagerSource struct {
 	cacheExpiry  time.Time // When the cache expires
 	mu           sync.RWMutex
 	stopCh       chan struct{}
+	closeOnce    sync.Once
 	options      SourceOptions
 }
 
 // NewSecretsManagerSourceFromMap creates a new Secrets Manager source from a config map.
 func NewSecretsManagerSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	secretID, ok := cfg["secret_id"].(string)
-	if !ok || secretID == "" {
-		return nil, fmt.Errorf("secretsmanager source requires 'secret_id'")
+	c := SecretsManagerSourceConfig{}
+	if err := decodeConfig("secretsmanager", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := SecretsManagerSourceConfig{
-		SecretID:     secretID,
-		CacheTTL:     5 * time.Minute,
-		PollInterval: 5 * time.Minute,
+	if err := required("secretsmanager", "secret_id", c.SecretID); err != nil {
+		return nil, err
 	}
-
-	if region, ok := cfg["region"].(string); ok {
-		sourceCfg.Region = region
-	}
-
-	if roleARN, ok := cfg["role_arn"].(string); ok {
-		sourceCfg.RoleARN = roleARN
-	}
-
-	if versionID, ok := cfg["version_id"].(string); ok {
-		sourceCfg.VersionID = versionID
-	}
-
-	if versionStage, ok := cfg["version_stage"].(string); ok {
-		sourceCfg.VersionStage = versionStage
-	}
-
-	if cacheTTL, ok := cfg["cache_ttl"].(string); ok {
-		if d, err := time.ParseDuration(cacheTTL); err == nil {
-			sourceCfg.CacheTTL = d
-		}
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	return NewSecretsManagerSource(context.Background(), sourceCfg)
+	return NewSecretsManagerSource(context.Background(), c)
 }
 
 // NewSecretsManagerSource creates a new Secrets Manager configuration source.
@@ -129,7 +98,7 @@ func NewSecretsManagerSource(ctx context.Context, cfg SecretsManagerSourceConfig
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("loading AWS config: %w", clean(err))
 	}
 
 	// Create Secrets Manager client options
@@ -199,7 +168,7 @@ func (s *SecretsManagerSource) getSecret(ctx context.Context) ([]byte, error) {
 
 	result, err := s.client.GetSecretValue(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("getting secret %s: %w", s.cfg.SecretID, err)
+		return nil, fmt.Errorf("getting secret %s: %w", s.cfg.SecretID, clean(err))
 	}
 
 	var data []byte
@@ -218,11 +187,12 @@ func (s *SecretsManagerSource) getSecret(ctx context.Context) ([]byte, error) {
 	if result.VersionId != nil {
 		s.lastVersion = *result.VersionId
 	}
+	version := s.lastVersion
 	s.mu.Unlock()
 
 	log.Debug().
 		Str("secret_id", s.cfg.SecretID).
-		Str("version", s.lastVersion).
+		Str("version", version).
 		Int("bytes", len(data)).
 		Msg("Fetched secret from Secrets Manager")
 
@@ -246,9 +216,9 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 			case <-s.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := s.hasChanged(ctx)
+				changed, err := bounded(ctx, s.hasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking Secrets Manager for changes")
+					log.Error().Err(clean(err)).Msg("Error checking Secrets Manager for changes")
 					continue
 				}
 
@@ -262,9 +232,9 @@ func (s *SecretsManagerSource) Watch(ctx context.Context) (<-chan *config.Config
 				s.cacheExpiry = time.Time{}
 				s.mu.Unlock()
 
-				cfg, err := s.Fetch(ctx)
+				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from Secrets Manager")
+					log.Error().Err(clean(err)).Msg("Error fetching config from Secrets Manager")
 					continue
 				}
 
@@ -297,7 +267,7 @@ func (s *SecretsManagerSource) hasChanged(ctx context.Context) (bool, error) {
 
 	result, err := s.client.DescribeSecret(ctx, input)
 	if err != nil {
-		return false, fmt.Errorf("describing secret: %w", err)
+		return false, fmt.Errorf("describing secret: %w", clean(err))
 	}
 
 	// Check if the current version has changed
@@ -337,7 +307,7 @@ func (s *SecretsManagerSource) Validate(ctx context.Context) error {
 
 	result, err := s.client.DescribeSecret(ctx, input)
 	if err != nil {
-		return fmt.Errorf("validating Secrets Manager access: %w", err)
+		return fmt.Errorf("validating Secrets Manager access: %w", clean(err))
 	}
 
 	// Check if secret is marked for deletion
@@ -358,6 +328,6 @@ func (s *SecretsManagerSource) InvalidateCache() {
 
 // Close releases any resources.
 func (s *SecretsManagerSource) Close() error {
-	close(s.stopCh)
+	s.closeOnce.Do(func() { close(s.stopCh) })
 	return nil
 }

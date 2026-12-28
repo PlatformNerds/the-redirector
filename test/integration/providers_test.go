@@ -1,510 +1,205 @@
 //go:build integration
-// +build integration
 
-// Integration tests for configuration providers.
-// Run with: go test -tags=integration ./test/integration/...
-//
-// Prerequisites:
-//   docker-compose -f test/integration/docker-compose.yml up -d
-//   ./test/integration/setup.sh
-
+// Package integration tests the config sources against emulators. Run it with
+// "make integration-test".
 package integration
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
-	"net/http/httptest"
+	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	clientv3 "go.etcd.io/etcd/client/v3"
+
 	"github.com/PlatformNerds/the-redirector/internal/providers"
 )
 
-// Test configuration used across all providers
-const testConfigYAML = `version: "1.0"
+// address of an emulator; the port can be changed as in docker-compose.yml.
+func address(variable, port string) string {
+	if p := os.Getenv(variable); p != "" {
+		port = p
+	}
+	return "127.0.0.1:" + port
+}
+
+// document returns a config with one rule.
+func document(id string) string {
+	return fmt.Sprintf(`version: "1.0"
 rules:
-  - id: test-redirect
-    match:
-      type: exact
-      path: /old
-    redirect:
-      to: https://new.example.com/
-      status: 301
-`
+  - id: %s
+    match: {type: exact, path: /old}
+    redirect: {to: https://new.example.com/, status: 301}
+`, id)
+}
 
-func TestS3Source_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
+type testCase struct {
+	kind   string
+	config map[string]interface{}
+	put    func(ctx context.Context, content string) error // creates or replaces the config
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Configure AWS SDK to use LocalStack
-	os.Setenv("AWS_ACCESS_KEY_ID", "test")
-	os.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-
-	source, err := providers.NewS3Source(ctx, providers.S3SourceConfig{
-		Bucket:   "test-config",
-		Key:      "redirector.yaml",
-		Region:   "us-east-1",
-		Endpoint: "http://localhost:4566",
-	})
+func cases(t *testing.T, ctx context.Context, run string) []testCase {
+	t.Helper()
+	awsURL := "http://" + address("LOCALSTACK_PORT", "4566")
+	t.Setenv("AWS_ACCESS_KEY_ID", "test")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")
+	t.Setenv("AWS_ENDPOINT_URL", awsURL)
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion("us-east-1"))
 	if err != nil {
-		t.Fatalf("failed to create S3 source: %v", err)
-	}
-	defer source.Close()
-
-	// Test Validate
-	if err := source.Validate(ctx); err != nil {
-		t.Fatalf("Validate failed: %v", err)
+		t.Fatal(err)
 	}
 
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
+	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true })
+	if _, err := s3Client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &run}); err != nil {
+		t.Fatalf("creating S3 bucket: %v", err)
+	}
+	ssmClient := ssm.NewFromConfig(awsCfg)
+	secrets := secretsmanager.NewFromConfig(awsCfg)
+
+	// The account and key are the public defaults of the emulator.
+	azure := "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;" +
+		"AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;" +
+		"BlobEndpoint=http://" + address("AZURITE_PORT", "10000") + "/devstoreaccount1;"
+	blobs, err := azblob.NewClientFromConnectionString(azure, nil)
 	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
+		t.Fatal(err)
+	}
+	if _, err := blobs.CreateContainer(ctx, run, nil); err != nil {
+		t.Fatalf("creating Azure container: %v", err)
 	}
 
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
+	gcsURL := "http://" + address("GCS_PORT", "4443")
+	if err := send(ctx, http.MethodPost, gcsURL+"/storage/v1/b?project=test", `{"name": "`+run+`"}`); err != nil {
+		t.Fatalf("creating GCS bucket: %v", err)
 	}
 
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
+	etcdAddress := address("ETCD_PORT", "2379")
+	etcd, err := clientv3.New(clientv3.Config{Endpoints: []string{etcdAddress}, DialTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { etcd.Close() })
+
+	return []testCase{
+		{"s3", map[string]interface{}{"bucket": run, "key": "rules.yaml", "region": "us-east-1", "endpoint": awsURL, "poll_interval": "1s"},
+			func(ctx context.Context, content string) error {
+				_, err := s3Client.PutObject(ctx, &s3.PutObjectInput{Bucket: &run, Key: aws.String("rules.yaml"), Body: strings.NewReader(content)})
+				return err
+			}},
+		{"parameterstore", map[string]interface{}{"path": "/" + run, "region": "us-east-1", "poll_interval": "1s"},
+			func(ctx context.Context, content string) error {
+				_, err := ssmClient.PutParameter(ctx, &ssm.PutParameterInput{
+					Name: aws.String("/" + run), Value: &content, Type: ssmtypes.ParameterTypeSecureString, Overwrite: aws.Bool(true)})
+				return err
+			}},
+		{"secretsmanager", map[string]interface{}{"secret_id": run, "region": "us-east-1", "poll_interval": "1s"},
+			func(ctx context.Context, content string) error {
+				if _, err := secrets.CreateSecret(ctx, &secretsmanager.CreateSecretInput{Name: &run, SecretString: &content}); err == nil {
+					return nil
+				}
+				_, err := secrets.PutSecretValue(ctx, &secretsmanager.PutSecretValueInput{SecretId: &run, SecretString: &content})
+				return err
+			}},
+		{"azureblob", map[string]interface{}{"container": run, "blob_name": "rules.yaml", "connection_string": azure, "poll_interval": "1s"},
+			func(ctx context.Context, content string) error {
+				_, err := blobs.UploadBuffer(ctx, run, "rules.yaml", []byte(content), nil)
+				return err
+			}},
+		{"gcs", map[string]interface{}{"bucket": run, "object": "rules.yaml", "endpoint": gcsURL + "/storage/v1/", "poll_interval": "1s"},
+			func(ctx context.Context, content string) error {
+				return send(ctx, http.MethodPost, gcsURL+"/upload/storage/v1/b/"+run+"/o?uploadType=media&name=rules.yaml", content)
+			}},
+		{"consul", map[string]interface{}{"key": run + "/rules", "address": address("CONSUL_PORT", "8500"), "wait_time": "5s"},
+			func(ctx context.Context, content string) error {
+				return send(ctx, http.MethodPut, "http://"+address("CONSUL_PORT", "8500")+"/v1/kv/"+url.PathEscape(run)+"/rules", content)
+			}},
+		{"etcd", map[string]interface{}{"key": "/" + run, "endpoints": []interface{}{etcdAddress}},
+			func(ctx context.Context, content string) error {
+				_, err := etcd.Put(ctx, "/"+run, content)
+				return err
+			}},
 	}
 }
 
-func TestParameterStoreSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Configure to use LocalStack
-	os.Setenv("AWS_ACCESS_KEY_ID", "test")
-	os.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	os.Setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
-
-	source, err := providers.NewParameterStoreSourceFromMap(map[string]interface{}{
-		"path":   "/redirector/config",
-		"region": "us-east-1",
-	})
+func send(ctx context.Context, method, target, body string) error {
+	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewBufferString(body))
 	if err != nil {
-		t.Fatalf("failed to create Parameter Store source: %v", err)
+		return err
 	}
-	defer source.Close()
-
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
+		return err
 	}
-
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		reply, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, reply)
 	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
+	return nil
 }
 
-func TestSecretsManagerSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+// Each source has to deliver the config, and then notice that it changed.
+func TestSources(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	run := fmt.Sprintf("redirector-%d", time.Now().UnixNano())
 
-	os.Setenv("AWS_ACCESS_KEY_ID", "test")
-	os.Setenv("AWS_SECRET_ACCESS_KEY", "test")
-	os.Setenv("AWS_ENDPOINT_URL", "http://localhost:4566")
+	for _, tt := range cases(t, ctx, run) {
+		t.Run(tt.kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
 
-	source, err := providers.NewSecretsManagerSourceFromMap(map[string]interface{}{
-		"secret_id": "redirector/config",
-		"region":    "us-east-1",
-	})
-	if err != nil {
-		t.Fatalf("failed to create Secrets Manager source: %v", err)
-	}
-	defer source.Close()
+			source, err := providers.Registry.Create(tt.kind, tt.config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			if _, err := source.Fetch(ctx); err == nil {
+				t.Error("no error although the config does not exist")
+			}
 
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
-	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
-	}
+			if err := tt.put(ctx, document("first")); err != nil {
+				t.Fatalf("writing config: %v", err)
+			}
+			if err := source.Validate(ctx); err != nil {
+				t.Errorf("Validate: %v", err)
+			}
+			cfg, err := source.Fetch(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Rules) != 1 || cfg.Rules[0].ID != "first" {
+				t.Fatalf("rules %+v", cfg.Rules)
+			}
 
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
-	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
-}
-
-func TestAzureBlobSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Azurite default connection string
-	connStr := "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
-
-	source, err := providers.NewAzureBlobSourceFromMap(map[string]interface{}{
-		"container":         "configs",
-		"blob_name":         "redirector.yaml",
-		"connection_string": connStr,
-	})
-	if err != nil {
-		t.Fatalf("failed to create Azure Blob source: %v", err)
-	}
-	defer source.Close()
-
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
-	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
-	}
-
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
-	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
-}
-
-func TestGCSSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Use endpoint with full path as recommended by fake-gcs-server docs
-	source, err := providers.NewGCSSourceFromMap(map[string]interface{}{
-		"bucket":   "test-config",
-		"object":   "redirector.yaml",
-		"endpoint": "http://localhost:4443/storage/v1/",
-	})
-	if err != nil {
-		t.Fatalf("failed to create GCS source: %v", err)
-	}
-	defer source.Close()
-
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
-	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
-	}
-
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
-	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
-}
-
-func TestConsulSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	source, err := providers.NewConsulSourceFromMap(map[string]interface{}{
-		"key":     "redirector/config",
-		"address": "127.0.0.1:8500",
-	})
-	if err != nil {
-		t.Fatalf("failed to create Consul source: %v", err)
-	}
-	defer source.Close()
-
-	// Test Validate
-	if err := source.Validate(ctx); err != nil {
-		t.Fatalf("Validate failed: %v", err)
-	}
-
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
-	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
-	}
-
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
-	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
-}
-
-func TestEtcdSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	source, err := providers.NewEtcdSourceFromMap(map[string]interface{}{
-		"key":       "/redirector/config",
-		"endpoints": []interface{}{"127.0.0.1:2379"},
-	})
-	if err != nil {
-		t.Fatalf("failed to create etcd source: %v", err)
-	}
-	defer source.Close()
-
-	// Test Validate
-	if err := source.Validate(ctx); err != nil {
-		t.Fatalf("Validate failed: %v", err)
-	}
-
-	// Test Fetch
-	cfg, err := source.Fetch(ctx)
-	if err != nil {
-		t.Fatalf("Fetch failed: %v", err)
-	}
-
-	if cfg == nil {
-		t.Fatal("expected config, got nil")
-	}
-
-	if len(cfg.Rules) == 0 {
-		t.Error("expected at least one rule")
-	}
-}
-
-func TestGitHubSource_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	// Mock GitHub API server
-	mux := http.NewServeMux()
-
-	// Repository endpoint (Validate)
-	mux.HandleFunc("/repos/test-org/test-repo", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"full_name": "test-org/test-repo",
-			"private":   false,
+			updates, err := source.Watch(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(time.Second) // let the watch begin
+			if err := tt.put(ctx, document("second")); err != nil {
+				t.Fatalf("changing config: %v", err)
+			}
+			for cfg := range updates { // closed when ctx ends
+				if len(cfg.Rules) == 1 && cfg.Rules[0].ID == "second" {
+					return
+				}
+			}
+			t.Error("the change was not noticed")
 		})
-	})
-
-	// Releases endpoint (Fetch with release strategy)
-	mux.HandleFunc("/repos/test-org/test-repo/releases", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode([]map[string]interface{}{
-			{
-				"tag_name":   "v1.2.0",
-				"prerelease": false,
-				"draft":      false,
-			},
-			{
-				"tag_name":   "v1.1.0-rc1",
-				"prerelease": true,
-				"draft":      false,
-			},
-		})
-	})
-
-	// Branches endpoint (Fetch with branch strategy)
-	mux.HandleFunc("/repos/test-org/test-repo/branches/main", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"commit": map[string]interface{}{
-				"sha": "abc123def456",
-			},
-		})
-	})
-
-	// Tags endpoint
-	mux.HandleFunc("/repos/test-org/test-repo/tags", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode([]map[string]interface{}{
-			{"name": "v1.2.0", "commit": map[string]interface{}{"sha": "abc123"}},
-			{"name": "config-3.0", "commit": map[string]interface{}{"sha": "def456"}},
-		})
-	})
-
-	// Contents endpoint (config file)
-	mux.HandleFunc("/repos/test-org/test-repo/contents/config.yaml", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/vnd.github.raw")
-		w.Header().Set("ETag", `"etag-integration-test"`)
-		w.Write([]byte(testConfigYAML))
-	})
-
-	server := httptest.NewServer(mux)
-	defer server.Close()
-
-	t.Run("validate", func(t *testing.T) {
-		source, err := providers.Registry.Create("github", map[string]interface{}{
-			"repository": "test-org/test-repo",
-			"base_url":   server.URL,
-			"token":      "test-pat-token",
-		})
-		if err != nil {
-			t.Fatalf("failed to create GitHub source: %v", err)
-		}
-		defer source.Close()
-
-		if err := source.Validate(ctx); err != nil {
-			t.Fatalf("Validate failed: %v", err)
-		}
-	})
-
-	t.Run("fetch with release strategy", func(t *testing.T) {
-		source, err := providers.Registry.Create("github", map[string]interface{}{
-			"repository":  "test-org/test-repo",
-			"base_url":    server.URL,
-			"token":       "test-pat-token",
-			"strategy":    "release",
-			"environment": "production",
-		})
-		if err != nil {
-			t.Fatalf("failed to create GitHub source: %v", err)
-		}
-		defer source.Close()
-
-		cfg, err := source.Fetch(ctx)
-		if err != nil {
-			t.Fatalf("Fetch failed: %v", err)
-		}
-		if cfg == nil {
-			t.Fatal("expected config, got nil")
-		}
-		if len(cfg.Rules) == 0 {
-			t.Error("expected at least one rule")
-		}
-	})
-
-	t.Run("fetch with branch strategy", func(t *testing.T) {
-		source, err := providers.Registry.Create("github", map[string]interface{}{
-			"repository":  "test-org/test-repo",
-			"base_url":    server.URL,
-			"token":       "test-pat-token",
-			"strategy":    "branch",
-			"environment": "production",
-		})
-		if err != nil {
-			t.Fatalf("failed to create GitHub source: %v", err)
-		}
-		defer source.Close()
-
-		cfg, err := source.Fetch(ctx)
-		if err != nil {
-			t.Fatalf("Fetch failed: %v", err)
-		}
-		if cfg == nil {
-			t.Fatal("expected config, got nil")
-		}
-		if len(cfg.Rules) == 0 {
-			t.Error("expected at least one rule")
-		}
-	})
-
-	t.Run("fetch with tag strategy and pattern", func(t *testing.T) {
-		source, err := providers.Registry.Create("github", map[string]interface{}{
-			"repository":  "test-org/test-repo",
-			"base_url":    server.URL,
-			"token":       "test-pat-token",
-			"strategy":    "tag",
-			"tag_pattern": "v*",
-		})
-		if err != nil {
-			t.Fatalf("failed to create GitHub source: %v", err)
-		}
-		defer source.Close()
-
-		cfg, err := source.Fetch(ctx)
-		if err != nil {
-			t.Fatalf("Fetch failed: %v", err)
-		}
-		if cfg == nil {
-			t.Fatal("expected config, got nil")
-		}
-	})
-}
-
-// TestWatch_Integration tests the watch functionality for providers that support it
-func TestConsulSource_Watch_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	source, err := providers.NewConsulSourceFromMap(map[string]interface{}{
-		"key":       "redirector/watch-test",
-		"address":   "127.0.0.1:8500",
-		"wait_time": "5s",
-	})
-	if err != nil {
-		t.Fatalf("failed to create Consul source: %v", err)
-	}
-	defer source.Close()
-
-	// Initial fetch to establish baseline
-	_, err = source.Fetch(ctx)
-	if err != nil {
-		t.Skipf("Skipping watch test - initial fetch failed: %v", err)
-	}
-
-	// Start watching
-	watchCh, err := source.Watch(ctx)
-	if err != nil {
-		t.Fatalf("Watch failed: %v", err)
-	}
-
-	// Verify watch channel is created
-	if watchCh == nil {
-		t.Fatal("expected watch channel, got nil")
-	}
-
-	// Note: Actually testing the watch would require updating the value
-	// in Consul and verifying we receive the update on the channel.
-	// This is a basic smoke test.
-}
-
-// loadLocalStackAWSConfig returns an AWS config configured for LocalStack
-func loadLocalStackAWSConfig(ctx context.Context) (aws.Config, error) {
-	return awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion("us-east-1"),
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
-		awsconfig.WithEndpointResolverWithOptions(
-			aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
-				return aws.Endpoint{
-					URL:           "http://localhost:4566",
-					SigningRegion: "us-east-1",
-				}, nil
-			}),
-		),
-	)
 }

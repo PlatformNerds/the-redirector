@@ -13,6 +13,7 @@ spec:
       name: http
   selector:
     {{- include "the-redirector.selectorLabels" . | nindent 4 }}
+{{- if .Values.managementService.enabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -30,3 +31,4 @@ spec:
       name: management
   selector:
     {{- include "the-redirector.selectorLabels" . | nindent 4 }}
+{{- end }}

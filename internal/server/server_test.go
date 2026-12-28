@@ -7,32 +7,17 @@ import (
 	"github.com/valyala/fasthttp"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
-	"github.com/PlatformNerds/the-redirector/internal/router"
-	"github.com/PlatformNerds/the-redirector/internal/stats"
-	"github.com/PlatformNerds/the-redirector/internal/versioning"
 )
 
 // newTestServer creates a minimal server suitable for handler-level tests.
 func newTestServer(t *testing.T, rules []config.Rule) *Server {
 	t.Helper()
 
-	r, err := router.New(rules)
+	s, err := New(&config.Config{Version: "test", Rules: rules}, "")
 	if err != nil {
-		t.Fatalf("creating router: %v", err)
+		t.Fatal(err)
 	}
-
-	cfg := &config.Config{
-		Version: "test",
-		Rules:   rules,
-	}
-
-	return &Server{
-		cfg:          cfg,
-		router:       r,
-		stats:        stats.NewCollector(stats.Config{Enabled: true, BufferSize: 100, SamplingRate: 1.0}),
-		versionStore: versioning.NewStore(10),
-		auditLog:     versioning.NewAuditLog(100),
-	}
+	return s
 }
 
 // executeHandler calls a fasthttp handler and returns the response context.
@@ -159,7 +144,7 @@ func TestHandleRedirect_NonRedirectStatus(t *testing.T) {
 func TestHandleHealth(t *testing.T) {
 	s := newTestServer(t, nil)
 
-	ctx := executeHandler(s.handleHealth, "GET", "/health")
+	ctx := executeHandler(s.handleHealthOnly, "GET", "/health")
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Errorf("Expected 200, got %d", ctx.Response.StatusCode())
@@ -177,7 +162,7 @@ func TestHandleHealth(t *testing.T) {
 func TestHandleReady(t *testing.T) {
 	s := newTestServer(t, nil)
 
-	ctx := executeHandler(s.handleReady, "GET", "/ready")
+	ctx := executeHandler(s.handleHealthOnly, "GET", "/ready")
 
 	if ctx.Response.StatusCode() != 200 {
 		t.Errorf("Expected 200, got %d", ctx.Response.StatusCode())
@@ -223,17 +208,6 @@ func TestHandleStats_Enabled(t *testing.T) {
 	}
 }
 
-func TestHandleStats_Disabled(t *testing.T) {
-	s := newTestServer(t, nil)
-	s.stats = nil // Simulate stats disabled
-
-	ctx := executeHandler(s.handleStats, "GET", "/stats")
-
-	if ctx.Response.StatusCode() != 503 {
-		t.Errorf("Expected 503, got %d", ctx.Response.StatusCode())
-	}
-}
-
 func TestHandleManagement_NotFound(t *testing.T) {
 	s := newTestServer(t, nil)
 
@@ -266,16 +240,6 @@ func TestHandleManagement_PublicEndpoints(t *testing.T) {
 	}
 }
 
-func TestHandleReload_RequiresPost(t *testing.T) {
-	s := newTestServer(t, nil)
-
-	ctx := executeHandler(s.handleReload, "GET", "/api/v1/reload")
-
-	if ctx.Response.StatusCode() != 405 {
-		t.Errorf("Expected 405 for GET request, got %d", ctx.Response.StatusCode())
-	}
-}
-
 func TestHandleReload_NoConfigPath(t *testing.T) {
 	s := newTestServer(t, nil)
 	s.configPath = ""
@@ -294,8 +258,6 @@ func TestHandleVersions(t *testing.T) {
 	s := newTestServer(t, []config.Rule{
 		{ID: "r1", Match: config.Match{Type: config.MatchTypeExact, Path: "/a"}},
 	})
-	// Add a version so there's something to return
-	s.versionStore.Add(s.cfg, "test-config.yaml")
 
 	ctx := executeHandler(s.handleVersions, "GET", "/api/v1/versions")
 
@@ -316,7 +278,6 @@ func TestHandleCurrentVersion(t *testing.T) {
 	s := newTestServer(t, []config.Rule{
 		{ID: "r1", Match: config.Match{Type: config.MatchTypeExact, Path: "/a"}},
 	})
-	s.versionStore.Add(s.cfg, "test-config.yaml")
 
 	ctx := executeHandler(s.handleCurrentVersion, "GET", "/api/v1/versions/current")
 
@@ -390,15 +351,5 @@ func TestHandleRedirect_HostAllowedWildcard(t *testing.T) {
 	// Should match the rule (the wildcard rule matches any host + /foo path)
 	if ctx.Response.StatusCode() != 301 {
 		t.Errorf("Expected 301, got %d", ctx.Response.StatusCode())
-	}
-}
-
-func TestRequirePermission_AuthDisabled(t *testing.T) {
-	s := newTestServer(t, nil)
-	// authMiddleware is nil - all permissions should be granted
-
-	ctx := &fasthttp.RequestCtx{}
-	if !s.requirePermission(ctx, "read") {
-		t.Error("Expected permission granted when auth is disabled")
 	}
 }

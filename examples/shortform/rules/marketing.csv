@@ -1,0 +1,12 @@
+# Marketing campaign redirects
+# Format: origin,destination[,status][,options...]
+# Options: preserve_path, preserve_query
+
+/promo/spring,https://shop.example.com/spring-sale,302
+/promo/summer,https://shop.example.com/summer-sale,302
+
+# Prefix, glob, regex and host rules work as in the short form
+/campaign/bf/,https://shop.example.com/black-friday/,302,preserve_path
+/landing/**,https://example.com/landing/,302,preserve_path,preserve_query
+^/go/([a-z0-9]+)$,https://example.com/links/$1,302
+promo.example.com:/,https://shop.example.com/,302,preserve_path

@@ -1,9 +1,12 @@
 package auth
 
 import (
+	"net"
+	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/valyala/fasthttp"
 )
 
@@ -233,7 +236,7 @@ func TestExtractAPIKey(t *testing.T) {
 	}{
 		{"X-API-Key header", "X-API-Key", "key123", "", "key123"},
 		{"ApiKey auth header", "Authorization", "ApiKey key456", "", "key456"},
-		{"query param", "", "", "key789", "key789"},
+		{"query param is ignored", "", "", "key789", ""},
 		{"header takes precedence", "X-API-Key", "key123", "key789", "key123"},
 		{"no key", "", "", "", ""},
 	}
@@ -251,5 +254,47 @@ func TestExtractAPIKey(t *testing.T) {
 				t.Errorf("ExtractAPIKey() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestJWT_RequiresExpiry(t *testing.T) {
+	a, err := NewJWTAuthenticator(&JWTConfig{Enabled: true, Secret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, JWTClaims{
+		RegisteredClaims: jwt.RegisteredClaims{Subject: "forever"},
+		Permissions:      []string{"admin"},
+	}).SignedString([]byte("s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.Request.Header.Set("Authorization", "Bearer "+token)
+	if _, err := a.Authenticate(ctx); err == nil {
+		t.Fatal("accepted a token without exp")
+	}
+}
+
+func TestMiddleware_AllowIPs(t *testing.T) {
+	m, err := NewMiddleware(&Config{Enabled: true, AllowIPs: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := &fasthttp.RequestCtx{}
+	ctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("10.1.2.3")})
+	if p, err := m.Authenticate(ctx); err != nil || !p.HasPermission(PermissionAdmin) {
+		t.Errorf("allowed address: %v, %v", p, err)
+	}
+	ctx.SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP("192.0.2.1")})
+	ctx.Request.Header.Set("X-Forwarded-For", "10.1.2.3")
+	if _, err := m.Authenticate(ctx); err == nil {
+		t.Error("a forwarded header bypassed auth")
+	}
+}
+
+func TestMiddleware_NothingConfigured(t *testing.T) {
+	if _, err := NewMiddleware(&Config{Enabled: true}); err == nil {
+		t.Error("enabled auth without any credentials should be an error")
 	}
 }

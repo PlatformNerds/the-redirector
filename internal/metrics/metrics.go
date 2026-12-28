@@ -3,6 +3,7 @@ package metrics
 
 import (
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -22,6 +23,7 @@ type BuildInfo struct {
 type Metrics struct {
 	// Request metrics
 	RequestsTotal    *prometheus.CounterVec
+	requestLabels    sync.Map // [2]string{method, status} seen in RequestsTotal
 	RequestDuration  *prometheus.HistogramVec
 	RequestsInFlight prometheus.Gauge
 
@@ -79,7 +81,7 @@ func New(registry prometheus.Registerer) *Metrics {
 				Help:      "HTTP request duration in seconds",
 				Buckets:   []float64{.00005, .0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1},
 			},
-			[]string{"method", "status", "rule_id"},
+			[]string{"method", "status"},
 		),
 
 		RequestsInFlight: promauto.With(registry).NewGauge(
@@ -284,8 +286,14 @@ func (m *Metrics) RecordRequest(method string, status int, ruleID string, durati
 		ruleID = "none"
 	}
 
+	method = methodLabel(method)
 	m.RequestsTotal.WithLabelValues(method, statusStr, ruleID).Inc()
-	m.RequestDuration.WithLabelValues(method, statusStr, ruleID).Observe(durationSeconds)
+	if labels := [2]string{method, statusStr}; ruleID != "none" {
+		if _, ok := m.requestLabels.Load(labels); !ok {
+			m.requestLabels.Store(labels, true)
+		}
+	}
+	m.RequestDuration.WithLabelValues(method, statusStr).Observe(durationSeconds)
 	m.ResponseSize.WithLabelValues(statusStr).Observe(float64(responseBytes))
 }
 
@@ -297,6 +305,17 @@ func (m *Metrics) RecordHostRejected() {
 // RecordRuleMatch records a rule match.
 func (m *Metrics) RecordRuleMatch(ruleID, matchType string) {
 	m.RuleMatchesTotal.WithLabelValues(ruleID, matchType).Inc()
+}
+
+// ForgetRule deletes the series of a rule that no longer exists. Rules with
+// generated IDs would otherwise add series for as long as the process runs.
+func (m *Metrics) ForgetRule(ruleID, matchType string) {
+	m.RuleMatchesTotal.DeleteLabelValues(ruleID, matchType)
+	m.requestLabels.Range(func(key, _ any) bool {
+		labels := key.([2]string)
+		m.RequestsTotal.DeleteLabelValues(labels[0], labels[1], ruleID)
+		return true
+	})
 }
 
 // RecordConfigReload records a config reload attempt.
@@ -322,6 +341,15 @@ func (m *Metrics) IncrementInFlight() {
 // DecrementInFlight decrements the in-flight request counter.
 func (m *Metrics) DecrementInFlight() {
 	m.RequestsInFlight.Dec()
+}
+
+// methodLabel keeps the method label bounded, because clients choose the method.
+func methodLabel(method string) string {
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE":
+		return method
+	}
+	return "other"
 }
 
 func statusToString(status int) string {

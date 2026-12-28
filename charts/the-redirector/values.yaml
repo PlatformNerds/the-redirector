@@ -21,6 +21,8 @@ serviceAccount:
   # The name of the service account to use.
   # If not set and create is true, a name is generated using the fullname template
   name: ""
+  # The redirector does not use the Kubernetes API
+  automountToken: false
 
 podAnnotations: {}
 
@@ -29,6 +31,8 @@ podSecurityContext:
   runAsUser: 1000
   runAsGroup: 1000
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 securityContext:
   allowPrivilegeEscalation: false
@@ -42,8 +46,13 @@ service:
   type: ClusterIP
   port: 8080
 
-# Management service (health, metrics, API)
+# Management API: metrics, statistics, reloading and pushing rules.
+# By default it only listens on 127.0.0.1 in the pod, where
+# "kubectl port-forward" can reach it. Enabling the service makes it listen on
+# all addresses, and requires config.auth (or, if you accept that anybody who
+# can reach it can change your redirects, config.server.insecure_management).
 managementService:
+  enabled: false
   type: ClusterIP
   port: 8081
 
@@ -88,79 +97,45 @@ affinity: {}
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
+  # Used instead of minAvailable if set
   # maxUnavailable: 1
 
-# Redirector configuration
+# Limits what can connect to the pods; needs a network plugin that supports it.
+# Redirects are open to everybody. The management port is only open to
+# managementFrom, a list of NetworkPolicy peers.
+networkPolicy:
+  enabled: true
+  managementFrom: []
+  # - namespaceSelector:
+  #     matchLabels:
+  #       kubernetes.io/metadata.name: monitoring
+
+# Port that serves only /health and /ready, for the probes
+healthPort: 8082
+
+# The redirector's configuration file, with the settings and names described in
+# https://github.com/PlatformNerds/the-redirector/blob/main/docs/CONFIGURATION.md
+# It is stored in a ConfigMap, so refer to secrets as ${NAME} and define NAME
+# in "secrets", "env" or "envFrom". Installing fails if a key is given literally.
+#
+# server.management_address and server.health_address are set by the chart.
 config:
-  # Inline configuration (takes precedence over configMap)
-  # Set this to provide config directly in values
-  inline: ""
-
-  # Name of an existing ConfigMap containing config.yaml
-  existingConfigMap: ""
-
-  # If neither inline nor existingConfigMap is set,
-  # a default config is created from these values:
   server:
     port: 8080
-    managementPort: 8081
-    readTimeout: 5s
-    writeTimeout: 5s
-    maxConnections: 100000
+    management_port: 8081
+    # trusted_proxies: ["10.0.0.0/8"]  # your ingress controller
 
   defaults:
-    statusCode: 301
-    preserveQuery: true
+    status_code: 301
+    preserve_query: true
 
-  stats:
-    enabled: true
-    bufferSize: 1000
-    samplingRate: 1.0
+  # auth:
+  #   enabled: true
+  #   api_keys:
+  #     - name: deploy
+  #       key: ${DEPLOY_API_KEY}
+  #       permissions: [write, reload, read]
 
-  # Authentication for management API
-  auth:
-    enabled: false
-    # API keys (use secrets for production)
-    apiKeys: []
-    #  - name: admin
-    #    key: ${ADMIN_API_KEY}
-    #    permissions: [admin]
-    # JWT configuration
-    jwt:
-      enabled: false
-      # secret: ${JWT_SECRET}
-    # IP allowlist - SECURITY WARNING: IPs listed here bypass ALL authentication!
-    # Default: empty (disabled) - this is the secure default.
-    # Only use for trusted internal services that cannot provide credentials.
-    allowIPs: []
-    # allowIPs:
-    #   - "10.0.0.5"  # Specific IP only - avoid broad CIDRs
-
-  # OpenTelemetry tracing
-  tracing:
-    enabled: false
-    endpoint: ""                  # OTLP gRPC endpoint (e.g., "tempo:4317")
-    serviceName: "the-redirector"
-    environment: ""
-    samplingRate: 1.0
-    insecure: true
-
-  # Rate limiting
-  rateLimit:
-    enabled: false
-    globalRPS: 10000
-    globalBurst: 20000
-    perIPRPS: 100
-    perIPBurst: 200
-    trustProxy: false
-    exemptIPs: []
-    pathLimits: []
-    # pathLimits:
-    #   - path: "/api/expensive"
-    #     rps: 10
-    #     burst: 20
-
-  # Redirect rules
   rules: []
   #  - id: example
   #    match:
@@ -170,13 +145,29 @@ config:
   #      to: https://example.com/new-path
   #      status: 301
 
-# Prometheus ServiceMonitor
+# Name of an existing ConfigMap with a config.yaml to use instead of "config".
+# It has to set server.health_address to ":8082" (see healthPort), and its ports
+# have to be the same as in "config.server".
+existingConfigMap: ""
+
+# Environment variables to store in a Secret, for use in "config". Prefer
+# envFrom with a Secret that is managed outside of Helm.
+secrets: {}
+#  DEPLOY_API_KEY: ...
+
+# Prometheus ServiceMonitor. Needs managementService.enabled, and Prometheus in
+# networkPolicy.managementFrom.
 serviceMonitor:
   enabled: false
   interval: 30s
   scrapeTimeout: 10s
-  labels: {}
   # Additional labels for ServiceMonitor
+  labels: {}
+  # Secret with an API key that has the "stats:read" permission. Not needed if
+  # config.auth.public_metrics is true.
+  apiKeySecret:
+    name: ""
+    key: ""
 
 # Environment variables
 env: []
@@ -198,7 +189,7 @@ extraVolumeMounts: []
 livenessProbe:
   httpGet:
     path: /health
-    port: management
+    port: health
   initialDelaySeconds: 5
   periodSeconds: 10
   timeoutSeconds: 3
@@ -208,7 +199,7 @@ livenessProbe:
 readinessProbe:
   httpGet:
     path: /ready
-    port: management
+    port: health
   initialDelaySeconds: 5
   periodSeconds: 5
   timeoutSeconds: 3

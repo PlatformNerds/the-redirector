@@ -1,5 +1,6 @@
 # The Redirector - Short-Form Configuration Example
 # This file demonstrates compact rule formats for managing large rule sets.
+# Try it: redirector -config examples/shortform/config.yaml
 #
 # Three formats are supported:
 # 1. Short-form YAML (inline): "/old -> https://new.com [options]"
@@ -26,6 +27,7 @@ defaults:
 # - Generating rules from scripts/spreadsheets
 # - Managing 1000s of rules without cluttering the main config
 #
+# Paths are relative to this file and cannot leave its directory.
 rules_include:
   - rules/marketing.csv       # CSV file with marketing redirects
   - rules/legacy-urls.csv     # Bulk legacy URL migrations
@@ -49,18 +51,19 @@ rules:
   - /temp-promo -> https://shop.example.com/sale [302]
   - /api/deprecated -> https://api.example.com/v2 [307]
 
-  # With preserve_path (for prefix-like behavior)
-  - /blog/* -> https://blog.example.com/ [preserve_path]
-  - /docs/* -> https://docs.example.com/ [301, preserve_path]
+  # A trailing slash makes a prefix rule. preserve_path keeps what follows.
+  - /blog/ -> https://blog.example.com/ [preserve_path]
+  - /docs/ -> https://docs.example.com/ [301, preserve_path]
 
   # Multiple options
-  - /api/v1/* -> https://api.example.com/v2/ [307, preserve_path, preserve_query]
+  - /search/ -> https://search.example.com/ [307, preserve_path, preserve_query]
 
   # Host-based redirects
   - old.example.com:/ -> https://new.example.com/ [preserve_path]
-  - legacy.example.com:/app/* -> https://app.example.com/ [preserve_path]
+  - legacy.example.com:/app/ -> https://app.example.com/ [preserve_path]
 
-  # Glob patterns (double wildcard)
+  # Glob patterns: * matches within one path segment, ** any number of them
+  - /files/* -> https://files.example.com/ [preserve_path]
   - /legacy/** -> https://new.example.com/ [preserve_path]
 
   # Regex patterns (start with ^)
@@ -118,20 +121,7 @@ rules:
 #   Pattern detection (automatic):
 #   - /exact/path          → exact match
 #   - /prefix/             → prefix match (trailing slash)
-#   - /glob/*              → glob match (* or **)
+#   - /glob/*, /glob/**    → glob match (one segment, or any number)
 #   - ^/regex/(\d+)$       → regex match (starts with ^)
 #
-# CSV FORMAT (rules.csv):
-#   # Comments start with #
-#   /source,https://destination
-#   /source,https://destination,301
-#   /source,https://destination,302,preserve_path
-#   /source,https://destination,307,preserve_path,preserve_query
-#
-# EXAMPLE CSV FILE (marketing.csv):
-#   # Marketing campaign redirects
-#   /promo/spring,https://shop.example.com/spring-sale,302
-#   /promo/summer,https://shop.example.com/summer-sale,302
-#   /campaign/bf/*,https://shop.example.com/black-friday/,302,preserve_path
-#   /landing/a,https://example.com/landing-a,302
-#   /landing/b,https://example.com/landing-b,302
+# CSV FORMAT: see rules/marketing.csv and rules/legacy-urls.csv

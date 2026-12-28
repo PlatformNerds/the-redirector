@@ -1,8 +1,10 @@
 package lint
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PlatformNerds/the-redirector/internal/config"
 )
@@ -115,60 +117,64 @@ func TestLinter_CheckGreedyPatterns_NegativePriority(t *testing.T) {
 	}
 }
 
-func TestLinter_CheckRegexPerformance_MultipleWildcard(t *testing.T) {
-	cfg := &config.Config{
-		Rules: []config.Rule{
-			{
-				ID:       "slow-regex",
-				Match:    config.Match{Type: config.MatchTypeRegex, Pattern: ".*foo.*bar.*"},
-				Redirect: config.Redirect{Status: 301, To: "http://example.com"},
-			},
-		},
+// lintYAML lints rules the way they reach the linter in production.
+func lintYAML(t *testing.T, rules string) *Result {
+	t.Helper()
+	cfg, err := config.ParseBytes([]byte("rules:\n" + rules))
+	if err != nil {
+		t.Fatal(err)
 	}
+	return New(cfg).Lint()
+}
 
-	// Need to validate to compile the regex
-	_ = cfg.Validate()
-
-	linter := New(cfg)
-	result := linter.Lint()
-
-	warnings := result.Warnings()
-	found := false
-	for _, w := range warnings {
-		if w.RuleID == "slow-regex" && w.Message == "Multiple '.*' in pattern can cause exponential backtracking" {
-			found = true
+// Lint errors block a sync, so correct rules must not cause any.
+func TestLinter_NoFalseErrors(t *testing.T) {
+	for name, rules := range map[string]string{
+		"nested quantifiers are fine in Go": `
+- {id: a, match: {type: regex, pattern: "^/(a+)+$"}, redirect: {to: https://example.com/}}`,
+		"catch-all to a page with its own rule": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}}
+- {id: home, match: {type: exact, path: /home}, redirect: {to: https://example.com/}}`,
+		"other host": `
+- {id: a, match: {type: exact, host: a.example, path: /x}, redirect: {to: /y}}
+- {id: b, match: {type: exact, host: b.example, path: /y}, redirect: {to: /x}}`,
+		"prefix ends at a path boundary": `
+- {id: a, match: {type: prefix, path: /old}, redirect: {to: /older, preserve_path: true}}`,
+	} {
+		if errs := lintYAML(t, rules).Errors(); len(errs) > 0 {
+			t.Errorf("%s: %+v", name, errs)
 		}
-	}
-	if !found {
-		t.Error("Expected warning for multiple .* in pattern")
 	}
 }
 
-func TestLinter_CheckRegexPerformance_NestedQuantifiers(t *testing.T) {
-	cfg := &config.Config{
-		Rules: []config.Rule{
-			{
-				ID:       "nested",
-				Match:    config.Match{Type: config.MatchTypeRegex, Pattern: "(a+)+"},
-				Redirect: config.Redirect{Status: 301, To: "http://example.com"},
-			},
-		},
-	}
-
-	_ = cfg.Validate()
-
-	linter := New(cfg)
-	result := linter.Lint()
-
-	errors := result.Errors()
-	found := false
-	for _, e := range errors {
-		if e.RuleID == "nested" && e.Message == "Nested quantifiers can cause catastrophic backtracking" {
-			found = true
+func TestLinter_LoopsWithPrecedence(t *testing.T) {
+	for name, rules := range map[string]string{
+		"to itself": `
+- {id: a, match: {type: exact, path: /x}, redirect: {to: /x}}`,
+		"catch-all to a page without a rule": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}}`,
+		"higher priority hides the way out": `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: /home}, priority: 10}
+- {id: home, match: {type: exact, path: /home}, redirect: {to: https://example.com/}}`,
+	} {
+		if errs := lintYAML(t, rules).Errors(); len(errs) != 1 {
+			t.Errorf("%s: errors %+v", name, errs)
 		}
 	}
-	if !found {
-		t.Error("Expected error for nested quantifiers")
+}
+
+func TestLinter_UnreachableFollowsPrecedence(t *testing.T) {
+	const rules = `
+- {id: p, match: {type: prefix, path: /x}, redirect: {to: https://example.com/p}, priority: %d}
+- {id: e, match: {type: exact, path: /x/y}, redirect: {to: https://example.com/e}}`
+	for priority, want := range map[int]bool{0: false, 10: true} {
+		got := false
+		for _, w := range lintYAML(t, fmt.Sprintf(rules, priority)).Warnings() {
+			got = got || strings.Contains(w.Message, "unreachable")
+		}
+		if got != want {
+			t.Errorf("priority %d: unreachable = %v, want %v", priority, got, want)
+		}
 	}
 }
 
@@ -757,5 +763,104 @@ func TestMultiSourceResult_HasErrors(t *testing.T) {
 	result = &MultiSourceResult{}
 	if result.HasErrors() {
 		t.Error("Expected HasErrors() to return false when there are no conflicts or errors")
+	}
+}
+
+// Loops are only loops if the destination comes back to the same host.
+func TestLinter_LoopsAreHostAware(t *testing.T) {
+	tests := []struct {
+		name, rules string
+		loop        string // severity, or "" for none
+	}{
+		{"domain move", `
+- {id: move, match: {host: old.example.com, type: prefix, path: /}, redirect: {to: https://new.example.com/, preserve_path: true}}
+- {id: promo, match: {host: new.example.com, path: /promo}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move below a path", `
+- {id: move, match: {host: a.example.com, type: prefix, path: /docs}, redirect: {to: https://b.example.com/docs, preserve_path: true}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move with regex", `
+- {id: move, match: {host: a.example.com, type: regex, pattern: '^/docs/(.*)$'}, redirect: {to: 'https://b.example.com/docs/$1'}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"domain move with glob", `
+- {id: move, match: {host: a.example.com, type: glob, pattern: /docs/**}, redirect: {to: https://b.example.com/docs, preserve_path: true}}
+- {id: other, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"regex pair on different hosts", `
+- {id: a, match: {host: a.example.com, type: regex, pattern: '^/x/(.*)$'}, redirect: {to: 'https://b.example.com/y/$1'}}
+- {id: b, match: {host: c.example.com, type: regex, pattern: '^/y/(.*)$'}, redirect: {to: 'https://a.example.com/x/$1'}}
+- {id: c, match: {host: b.example.com, path: /z}, redirect: {to: https://shop.example.com/}}`, ""},
+		{"more specific rule takes the destination", `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: prefix, path: /}, redirect: {to: https://shop.example.com/, preserve_path: true}}`, ""},
+		{"same host", `
+- {id: a, match: {host: a.example.com, type: prefix, path: /docs}, redirect: {to: https://a.example.com/docs/new, preserve_path: true}}`, "error"},
+		{"same host, spelled differently", `
+- {id: a, match: {host: A.example.com., type: prefix, path: /docs}, redirect: {to: https://a.example.com:443/docs/new, preserve_path: true}}`, "error"},
+		{"rule for all hosts", `
+- {id: all, match: {type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, path: /x}, redirect: {to: https://shop.example.com/}}`, "error"},
+		{"two hosts pointing at each other", `
+- {id: a, match: {host: a.example.com, type: prefix, path: /}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: prefix, path: /}, redirect: {to: https://a.example.com/, preserve_path: true}}`, "error"},
+		{"preserved path changes the target", `
+- {id: a, match: {type: prefix, path: /a}, redirect: {to: /b, preserve_path: true}}
+- {id: b, match: {type: prefix, path: /b}, redirect: {to: /a, preserve_path: true}}`, "error"},
+		{"regex on the same host", `
+- {id: a, match: {host: a.example.com, type: regex, pattern: '^/x/(.*)$'}, redirect: {to: 'https://a.example.com/x/y/$1'}}`, "warning"},
+		{"globs on two hosts", `
+- {id: a, match: {host: a.example.com, type: glob, pattern: /**}, redirect: {to: https://b.example.com/, preserve_path: true}}
+- {id: b, match: {host: b.example.com, type: glob, pattern: /**}, redirect: {to: https://a.example.com/, preserve_path: true}}`, "warning"},
+	}
+	for _, tt := range tests {
+		cfg, err := config.ParseBytes([]byte("rules:" + tt.rules))
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		found := ""
+		for _, issue := range New(cfg).Lint().Issues {
+			if strings.Contains(issue.Message, "loop") || strings.Contains(strings.ToLower(issue.Message), "circular") {
+				found = string(issue.Severity)
+			}
+		}
+		if found != tt.loop {
+			t.Errorf("%s: loop reported as %q, want %q", tt.name, found, tt.loop)
+		}
+	}
+}
+
+// The time must not grow with the square of the number of rules.
+func TestLinter_LargeRuleSet(t *testing.T) {
+	cfg := &config.Config{}
+	for i := range 20000 {
+		cfg.Rules = append(cfg.Rules, config.Rule{
+			ID:       fmt.Sprint("r", i),
+			Priority: i % 3,
+			Match:    config.Match{Type: []config.MatchType{config.MatchTypeExact, config.MatchTypePrefix}[i%2], Path: fmt.Sprintf("/%d/page", i)},
+			Redirect: config.Redirect{Status: 301, To: "https://example.com/"},
+		})
+	}
+	half := &config.Config{Rules: cfg.Rules[:10000]}
+	rest := &config.Config{Rules: cfg.Rules[10000:]}
+	start := time.Now()
+	New(cfg).Lint()
+	NewMultiSource([]SourceInput{{Name: "a", Config: half}, {Name: "b", Config: rest}}).Lint()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("took %v", took)
+	}
+}
+
+func TestMultiSourceLinter_NormalizesHosts(t *testing.T) {
+	source := func(name, match string) SourceInput {
+		cfg, err := config.ParseBytes([]byte("rules: [{id: x, match: {" + match + "}, redirect: {to: https://example.com/}}]"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return SourceInput{Name: name, Prefix: name, Config: cfg}
+	}
+	result := NewMultiSource([]SourceInput{
+		source("a", "host: www.example.com, path: /a"),
+		source("b", "host: 'WWW.example.com.:443', path: /a"),
+	}).Lint()
+	if len(result.Conflicts) != 1 || result.Conflicts[0].MatchType != "exact" {
+		t.Errorf("conflicts %+v", result.Conflicts)
 	}
 }

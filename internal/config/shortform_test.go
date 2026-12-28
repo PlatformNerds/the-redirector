@@ -298,7 +298,7 @@ func TestLoadCSVFile(t *testing.T) {
 	}
 }
 
-func TestLoadFlexible_ShortFormYAML(t *testing.T) {
+func TestLoad_ShortFormYAML(t *testing.T) {
 	// Create temp YAML file with short-form rules
 	content := `version: "1.0"
 
@@ -326,9 +326,9 @@ rules:
 		t.Fatalf("Failed to write test YAML: %v", err)
 	}
 
-	cfg, err := LoadFlexible(yamlPath)
+	cfg, err := Load(yamlPath)
 	if err != nil {
-		t.Fatalf("LoadFlexible failed: %v", err)
+		t.Fatalf("Load failed: %v", err)
 	}
 
 	if len(cfg.Rules) != 4 {
@@ -350,7 +350,7 @@ rules:
 	}
 }
 
-func TestLoadFlexible_WithIncludes(t *testing.T) {
+func TestLoad_WithIncludes(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	// Create CSV rules file
@@ -379,9 +379,9 @@ rules_include:
 		t.Fatalf("Failed to write YAML: %v", err)
 	}
 
-	cfg, err := LoadFlexible(yamlPath)
+	cfg, err := Load(yamlPath)
 	if err != nil {
-		t.Fatalf("LoadFlexible failed: %v", err)
+		t.Fatalf("Load failed: %v", err)
 	}
 
 	// Should have 1 from main + 2 from CSV = 3 rules

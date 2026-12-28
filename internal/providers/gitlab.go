@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strings"
 	"sync"
 	"time"
@@ -21,43 +20,21 @@ func init() {
 	Registry.Register("gitlab", NewGitLabSource)
 }
 
-// GitLabSource reads configuration from a GitLab repository.
-// It supports:
-//   - Project Token, Personal Access Token, or OAuth authentication
-//   - Release-based deployments (only deploy tagged releases)
-//   - Branch tracking (for staging/development)
-//   - Webhook-driven updates (real-time)
-//   - Polling fallback
+// GitLabSource reads configuration from a GitLab project, following releases,
+// tags or a branch, or pinned to one commit.
 type GitLabSource struct {
-	// Repository settings
-	projectPath string // Full project path (namespace/project)
-	filePath    string // Path to config file in repo
-
-	// Deployment settings
+	projectPath string // namespace/project
+	filePath    string // config file in the repository
 	strategy    DeploymentStrategy
-	environment string // maps to branch or release channel
-	tagPattern  string // glob pattern for tag matching (e.g., "v*", "config-*")
+	environment string // maps to a branch or a release channel
+	tagPattern  string // glob for tag names, e.g. "v*"
+	ref         string // fixed commit, branch, tag or release tag
 
-	// Auth
-	auth GitLabAuth
-
-	// GitLab server
-	baseURL string // https://gitlab.com or self-hosted URL
-
-	// State
-	currentRef  string // Current commit SHA or tag
-	currentETag string
-
-	// Options
+	auth    GitLabAuth
+	baseURL string
 	options SourceOptions
-
-	// HTTP client
-	client *http.Client
-
-	// Webhook handling
-	webhookChan chan *config.Config
-	mu          sync.RWMutex
-	stopCh      chan struct{}
+	client  *http.Client
+	cache   configCache
 }
 
 // GitLabAuth configures authentication to GitLab.
@@ -145,20 +122,18 @@ func (a *GitLabOAuthAuth) refreshToken(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(ctx, "POST", a.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
-		return fmt.Errorf("creating refresh request: %w", err)
+		return fmt.Errorf("creating refresh request: %w", clean(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := do(newHTTPClient(30*time.Second), req)
 	if err != nil {
 		return fmt.Errorf("refreshing token: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("token refresh returned %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("token refresh: %w", statusError(req, resp.StatusCode))
 	}
 
 	var tokenResp struct {
@@ -168,7 +143,7 @@ func (a *GitLabOAuthAuth) refreshToken(ctx context.Context) error {
 		TokenType    string `json:"token_type"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxConfigBytes)).Decode(&tokenResp); err != nil {
 		return fmt.Errorf("decoding token response: %w", err)
 	}
 
@@ -183,89 +158,78 @@ func (a *GitLabOAuthAuth) refreshToken(ctx context.Context) error {
 
 // GitLabSourceConfig configures the GitLab source.
 type GitLabSourceConfig struct {
-	// Project in "namespace/project" format (URL-encoded if needed)
-	Project string `yaml:"project" json:"project"`
+	// Project in "namespace/project" format
+	Project string `yaml:"project"`
 
-	// Path to config file in repository
-	Path string `yaml:"path" json:"path"`
+	// Path to the config file in the repository (default: config.yaml)
+	Path string `yaml:"path"`
 
 	// BaseURL for self-hosted GitLab (default: https://gitlab.com)
-	BaseURL string `yaml:"base_url" json:"base_url"`
+	BaseURL string `yaml:"base_url"`
 
-	// Strategy determines how deployments work
-	Strategy DeploymentStrategy `yaml:"strategy" json:"strategy"`
+	// Strategy selects the revision (default: release, or branch if Ref is set)
+	Strategy DeploymentStrategy `yaml:"strategy"`
 
-	// Environment maps to branch/release channel
-	Environment string `yaml:"environment" json:"environment"`
+	// Ref names the revision: a full SHA for the commit strategy, otherwise
+	// the branch, tag or release tag to use.
+	Ref string `yaml:"ref"`
 
-	// TagPattern for tag-based deployments (glob pattern)
-	TagPattern string `yaml:"tag_pattern" json:"tag_pattern"`
+	// Environment picks the branch or release channel when Ref is not set.
+	Environment string `yaml:"environment"`
 
-	// Token authentication
-	Token     string `yaml:"token" json:"token"`
-	TokenType string `yaml:"token_type" json:"token_type"` // "private-token" or "oauth"
+	// TagPattern is a glob for the tag strategy, e.g. "v*"
+	TagPattern string `yaml:"tag_pattern"`
 
-	// WebhookToken for validating webhook payloads
-	WebhookToken string `yaml:"webhook_token" json:"webhook_token"`
+	Token     string `yaml:"token"`
+	TokenType string `yaml:"token_type"` // "private-token" or "oauth"
+
+	PollInterval time.Duration `yaml:"poll_interval"`
 }
 
 // NewGitLabSource creates a new GitLab configuration source.
 func NewGitLabSource(cfg map[string]interface{}) (Source, error) {
-	project, ok := cfg["project"].(string)
-	if !ok || project == "" {
-		return nil, fmt.Errorf("gitlab source requires 'project' (namespace/project)")
+	c := GitLabSourceConfig{
+		Path:         "config.yaml",
+		BaseURL:      "https://gitlab.com",
+		Environment:  "production",
+		TokenType:    "private-token",
+		PollInterval: DefaultSourceOptions().PollInterval,
+	}
+	if err := decodeConfig("gitlab", cfg, &c); err != nil {
+		return nil, err
+	}
+	if err := required("gitlab", "project", c.Project); err != nil {
+		return nil, err
+	}
+	if c.Strategy == "" {
+		c.Strategy = defaultStrategy(c.Ref)
+	}
+	if err := checkRevision(c.Strategy, c.Ref); err != nil {
+		return nil, fmt.Errorf("gitlab source: %w", err)
+	}
+	if c.TokenType != "private-token" && c.TokenType != "oauth" {
+		return nil, fmt.Errorf("gitlab source: unknown token_type %q (use private-token or oauth)", c.TokenType)
+	}
+	if c.PollInterval <= 0 {
+		return nil, fmt.Errorf("gitlab source: poll_interval must be positive")
 	}
 
-	path, ok := cfg["path"].(string)
-	if !ok || path == "" {
-		path = "config.yaml" // Default config path
-	}
-
-	baseURL := "https://gitlab.com"
-	if b, ok := cfg["base_url"].(string); ok && b != "" {
-		baseURL = strings.TrimSuffix(b, "/")
-	}
-
-	strategy := StrategyRelease // Default to release-based
-	if s, ok := cfg["strategy"].(string); ok {
-		strategy = DeploymentStrategy(s)
-	}
-
-	environment := "production"
-	if e, ok := cfg["environment"].(string); ok {
-		environment = e
-	}
-
-	tagPattern := ""
-	if tp, ok := cfg["tag_pattern"].(string); ok {
-		tagPattern = tp
-	}
-
+	options := DefaultSourceOptions()
+	options.PollInterval = c.PollInterval
 	source := &GitLabSource{
-		projectPath: project,
-		filePath:    path,
-		baseURL:     baseURL,
-		strategy:    strategy,
-		environment: environment,
-		tagPattern:  tagPattern,
-		options:     DefaultSourceOptions(),
-		client:      &http.Client{Timeout: 30 * time.Second},
-		webhookChan: make(chan *config.Config, 1),
-		stopCh:      make(chan struct{}),
+		projectPath: c.Project,
+		filePath:    c.Path,
+		baseURL:     strings.TrimSuffix(c.BaseURL, "/"),
+		strategy:    c.Strategy,
+		environment: c.Environment,
+		tagPattern:  c.TagPattern,
+		ref:         c.Ref,
+		options:     options,
+		client:      newHTTPClient(30 * time.Second),
 	}
-
-	// Configure token auth if provided
-	if token, ok := cfg["token"].(string); ok && token != "" {
-		tokenType := "private-token"
-		if t, ok := cfg["token_type"].(string); ok {
-			tokenType = t
-		}
-		source.auth = &GitLabTokenAuth{
-			Token:     token,
-			TokenType: tokenType,
-		}
+	if c.Token != "" {
+		source.auth = &GitLabTokenAuth{Token: c.Token, TokenType: c.TokenType}
 	}
-
 	return source, nil
 }
 
@@ -276,44 +240,41 @@ func (g *GitLabSource) Name() string {
 
 // Fetch retrieves the configuration from GitLab.
 func (g *GitLabSource) Fetch(ctx context.Context) (*config.Config, error) {
-	var ref string
-	var err error
+	ref, err := g.resolveRef(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", g.strategy, err)
+	}
+	// Without a ref, GitLab would serve the default branch.
+	if ref == "" {
+		return nil, fmt.Errorf("resolving %s: GitLab returned no revision", g.strategy)
+	}
 
+	req, err := g.newRequest(ctx, "/repository/files/"+url.PathEscape(g.filePath)+"/raw?ref="+url.QueryEscape(ref))
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := g.cache.fetch(g.client, req)
+	if err != nil {
+		return nil, fmt.Errorf("fetching %s at %s: %w", g.filePath, ref, err)
+	}
+	return cfg, nil
+}
+
+// resolveRef returns the revision to deploy.
+func (g *GitLabSource) resolveRef(ctx context.Context) (string, error) {
+	if g.ref != "" && g.strategy != StrategyBranch {
+		return g.ref, checkRevision(g.strategy, g.ref)
+	}
 	switch g.strategy {
 	case StrategyRelease:
-		ref, err = g.getLatestRelease(ctx)
+		return g.latestRelease(ctx)
 	case StrategyTag:
-		ref, err = g.getLatestTag(ctx)
+		return g.latestTag(ctx)
 	case StrategyBranch:
-		ref, err = g.getBranchRef(ctx)
-	case StrategyCommit:
-		ref = g.currentRef // Use pinned commit
+		return g.branchHead(ctx)
 	default:
-		return nil, fmt.Errorf("unknown deployment strategy: %s", g.strategy)
+		return "", checkRevision(g.strategy, g.ref)
 	}
-
-	if err != nil {
-		return nil, fmt.Errorf("getting ref: %w", err)
-	}
-
-	// Fetch config file content
-	content, err := g.getFileContent(ctx, ref)
-	if err != nil {
-		return nil, fmt.Errorf("fetching config: %w", err)
-	}
-
-	// Parse configuration
-	cfg, err := config.ParseBytes(content)
-	if err != nil {
-		return nil, fmt.Errorf("parsing config: %w", err)
-	}
-
-	// Update current ref
-	g.mu.Lock()
-	g.currentRef = ref
-	g.mu.Unlock()
-
-	return cfg, nil
 }
 
 // apiURL constructs the GitLab API URL for the project.
@@ -323,439 +284,99 @@ func (g *GitLabSource) apiURL(path string) string {
 	return fmt.Sprintf("%s/api/v4/projects/%s%s", g.baseURL, encodedProject, path)
 }
 
-// getLatestRelease finds the latest release for the environment.
-func (g *GitLabSource) getLatestRelease(ctx context.Context) (string, error) {
-	// GET /projects/:id/releases
-	apiURL := g.apiURL("/releases")
-
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return "", err
-	}
-
-	if err = g.addAuthHeader(req); err != nil {
-		return "", err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitLab API returned %d", resp.StatusCode)
-	}
-
+// latestRelease returns the tag of the newest release for the environment.
+// GitLab has no prerelease flag, so tags containing -rc, -beta or -alpha count
+// as prereleases.
+func (g *GitLabSource) latestRelease(ctx context.Context) (string, error) {
 	var releases []struct {
-		TagName     string    `json:"tag_name"`
-		ReleasedAt  time.Time `json:"released_at"`
-		Upcoming    bool      `json:"upcoming_release"`
-		Description string    `json:"description"`
+		TagName  string `json:"tag_name"`
+		Upcoming bool   `json:"upcoming_release"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return "", fmt.Errorf("decoding releases: %w", err)
+	if err := g.get(ctx, "/releases?per_page=100", &releases); err != nil {
+		return "", err
 	}
-
-	for _, release := range releases {
-		// Skip upcoming/draft releases
-		if release.Upcoming {
+	for _, r := range releases {
+		prerelease := strings.Contains(r.TagName, "-rc") ||
+			strings.Contains(r.TagName, "-beta") ||
+			strings.Contains(r.TagName, "-alpha")
+		if r.Upcoming || (g.environment == "production" && prerelease) || (g.environment == "staging" && !prerelease) {
 			continue
 		}
-
-		// GitLab doesn't have prerelease flag like GitHub
-		// Convention: use tag naming or description to identify
-		isPrerelease := strings.Contains(release.TagName, "-rc") ||
-			strings.Contains(release.TagName, "-beta") ||
-			strings.Contains(release.TagName, "-alpha")
-
-		// Production: skip prereleases
-		if g.environment == "production" && isPrerelease {
-			continue
-		}
-
-		// Staging: prefer prereleases
-		if g.environment == "staging" && !isPrerelease {
-			continue
-		}
-
-		return release.TagName, nil
+		return r.TagName, nil
 	}
-
 	return "", fmt.Errorf("no suitable release found for environment %s", g.environment)
 }
 
-// getLatestTag finds the latest tag.
-func (g *GitLabSource) getLatestTag(ctx context.Context) (string, error) {
-	// GET /projects/:id/repository/tags
-	apiURL := g.apiURL("/repository/tags")
-
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return "", err
-	}
-
-	if err = g.addAuthHeader(req); err != nil {
-		return "", err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitLab API returned %d", resp.StatusCode)
-	}
-
+// latestTag returns the most recently updated tag that matches the pattern.
+func (g *GitLabSource) latestTag(ctx context.Context) (string, error) {
 	var tags []struct {
-		Name   string `json:"name"`
-		Commit struct {
-			ID string `json:"id"`
-		} `json:"commit"`
+		Name string `json:"name"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&tags); err != nil {
-		return "", fmt.Errorf("decoding tags: %w", err)
+	if err := g.get(ctx, "/repository/tags?per_page=100", &tags); err != nil {
+		return "", err
 	}
-
-	if len(tags) == 0 {
-		return "", fmt.Errorf("no tags found")
-	}
-
-	// Filter by tag pattern if configured
-	if g.tagPattern != "" {
-		for _, tag := range tags {
-			if matched, _ := path.Match(g.tagPattern, tag.Name); matched {
-				return tag.Name, nil
-			}
+	for _, tag := range tags {
+		if matchesTag(g.tagPattern, tag.Name) {
+			return tag.Name, nil
 		}
-		return "", fmt.Errorf("no tags matching pattern %q found", g.tagPattern)
 	}
-
-	// Return the latest tag (GitLab returns sorted by date desc by default)
-	return tags[0].Name, nil
+	return "", fmt.Errorf("no tags matching pattern %q found", g.tagPattern)
 }
 
-// getBranchRef gets the current commit SHA for a branch.
-func (g *GitLabSource) getBranchRef(ctx context.Context) (string, error) {
-	branch := g.environmentToBranch()
-
-	// GET /projects/:id/repository/branches/:branch
-	apiURL := g.apiURL("/repository/branches/" + url.PathEscape(branch))
-
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return "", err
+// branchHead returns the commit a branch points to, so that the file is read
+// from a fixed revision.
+func (g *GitLabSource) branchHead(ctx context.Context) (string, error) {
+	branch := g.ref
+	if branch == "" {
+		branch = branchFor(g.environment)
 	}
-
-	if err = g.addAuthHeader(req); err != nil {
-		return "", err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GitLab API returned %d", resp.StatusCode)
-	}
-
-	var branchInfo struct {
+	var info struct {
 		Commit struct {
 			ID string `json:"id"`
 		} `json:"commit"`
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&branchInfo); err != nil {
-		return "", fmt.Errorf("decoding branch: %w", err)
+	if err := g.get(ctx, "/repository/branches/"+url.PathEscape(branch), &info); err != nil {
+		return "", err
 	}
-
-	return branchInfo.Commit.ID, nil
+	return info.Commit.ID, nil
 }
 
-// environmentToBranch maps environment names to branches.
-func (g *GitLabSource) environmentToBranch() string {
-	switch g.environment {
-	case "production":
-		return "main"
-	case "staging":
-		return "staging"
-	case "development":
-		return "develop"
-	default:
-		return g.environment // Use as-is if not a known environment
-	}
-}
-
-// getFileContent fetches the config file at a specific ref.
-func (g *GitLabSource) getFileContent(ctx context.Context, ref string) ([]byte, error) {
-	// GET /projects/:id/repository/files/:file_path/raw?ref=:ref
-	encodedPath := url.PathEscape(g.filePath)
-	apiURL := g.apiURL(fmt.Sprintf("/repository/files/%s/raw", encodedPath))
-	apiURL += "?ref=" + url.QueryEscape(ref)
-
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+// newRequest prepares a request for a path below the project.
+func (g *GitLabSource) newRequest(ctx context.Context, path string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.apiURL(path), nil)
 	if err != nil {
-		return nil, err
+		return nil, clean(err)
 	}
-
-	if err = g.addAuthHeader(req); err != nil {
-		return nil, err
-	}
-
-	// Use ETag for caching
-	g.mu.RLock()
-	if g.currentETag != "" {
-		req.Header.Set("If-None-Match", g.currentETag)
-	}
-	g.mu.RUnlock()
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	// Not modified
-	if resp.StatusCode == http.StatusNotModified {
-		return nil, fmt.Errorf("config not modified")
-	}
-
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("config file not found: %s", g.filePath)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GitLab API returned %d", resp.StatusCode)
-	}
-
-	// Update ETag
-	if etag := resp.Header.Get("ETag"); etag != "" {
-		g.mu.Lock()
-		g.currentETag = etag
-		g.mu.Unlock()
-	}
-
-	// Read content
-	return io.ReadAll(resp.Body)
-}
-
-// addAuthHeader adds authentication to the request.
-func (g *GitLabSource) addAuthHeader(req *http.Request) error {
-	req.Header.Set("Accept", "application/json")
-
 	if g.auth != nil {
-		return g.auth.AddAuth(req)
+		return req, g.auth.AddAuth(req)
 	}
-
-	return nil
+	return req, nil
 }
 
-// Watch returns a channel for config updates.
-// Supports both webhook-driven and polling-based updates.
+func (g *GitLabSource) get(ctx context.Context, path string, out any) error {
+	req, err := g.newRequest(ctx, path)
+	if err != nil {
+		return err
+	}
+	return getJSON(g.client, req, out)
+}
+
+// Watch polls the project for changes.
 func (g *GitLabSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
-	updates := make(chan *config.Config, 1)
-
-	go func() {
-		defer close(updates)
-
-		// Poll for changes as fallback
-		ticker := time.NewTicker(g.options.PollInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-g.stopCh:
-				return
-
-			// Webhook-triggered update
-			case cfg := <-g.webhookChan:
-				updates <- cfg
-
-			// Polling fallback
-			case <-ticker.C:
-				cfg, err := g.Fetch(ctx)
-				if err == nil {
-					updates <- cfg
-				}
-			}
-		}
-	}()
-
-	return updates, nil
+	return pollForChanges(ctx, "gitlab", g.options.PollInterval, g.Fetch), nil
 }
 
-// HandleWebhook processes incoming GitLab webhook events.
-// This should be called by the webhook HTTP handler.
-//
-// GitLab webhook events:
-//   - "Tag Push Hook": New tag created
-//   - "Push Hook": Push to branch
-//   - "Release Hook": New release published
-func (g *GitLabSource) HandleWebhook(ctx context.Context, event string, payload []byte) error {
-	switch event {
-	case "Release Hook":
-		if g.strategy == StrategyRelease {
-			return g.handleReleaseEvent(ctx, payload)
-		}
-	case "Push Hook":
-		if g.strategy == StrategyBranch {
-			return g.handlePushEvent(ctx, payload)
-		}
-	case "Tag Push Hook":
-		if g.strategy == StrategyTag {
-			return g.handleTagEvent(ctx, payload)
-		}
-	}
-
-	return nil // Ignore irrelevant events
-}
-
-func (g *GitLabSource) handleReleaseEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		Action string `json:"action"` // "create", "update", "delete"
-		Tag    string `json:"tag"`
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	// Only process new releases
-	if event.Action != "create" {
-		return nil
-	}
-
-	// Fetch and push new config
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-		// Channel full, skip
-	}
-
-	return nil
-}
-
-func (g *GitLabSource) handlePushEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		Ref string `json:"ref"` // "refs/heads/main"
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	expectedRef := "refs/heads/" + g.environmentToBranch()
-	if event.Ref != expectedRef {
-		return nil // Not our branch
-	}
-
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-	}
-
-	return nil
-}
-
-func (g *GitLabSource) handleTagEvent(ctx context.Context, payload []byte) error {
-	var event struct {
-		Ref string `json:"ref"` // "refs/tags/v1.0.0"
-	}
-
-	if err := json.Unmarshal(payload, &event); err != nil {
-		return err
-	}
-
-	// Verify it's a tag
-	if !strings.HasPrefix(event.Ref, "refs/tags/") {
-		return nil
-	}
-
-	// Skip tags that don't match the configured pattern
-	if g.tagPattern != "" {
-		tagName := strings.TrimPrefix(event.Ref, "refs/tags/")
-		if matched, _ := path.Match(g.tagPattern, tagName); !matched {
-			return nil
-		}
-	}
-
-	cfg, err := g.Fetch(ctx)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case g.webhookChan <- cfg:
-	default:
-	}
-
-	return nil
-}
-
-// SupportsWatch returns true - GitLab supports webhooks.
+// SupportsWatch returns true.
 func (g *GitLabSource) SupportsWatch() bool {
 	return true
 }
 
 // Validate checks GitLab API access.
 func (g *GitLabSource) Validate(ctx context.Context) error {
-	// Try to access the project
-	apiURL := g.apiURL("")
-
-	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
-	if err != nil {
-		return err
-	}
-
-	if err = g.addAuthHeader(req); err != nil {
-		return err
-	}
-
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("accessing GitLab: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("project %s not found or not accessible", g.projectPath)
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return fmt.Errorf("authentication failed - check GitLab token")
-	}
-
-	if resp.StatusCode == http.StatusForbidden {
-		return fmt.Errorf("access forbidden - check token permissions")
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitLab API returned %d", resp.StatusCode)
-	}
-
-	return nil
+	return g.get(ctx, "", nil)
 }
 
 // Close releases resources.
 func (g *GitLabSource) Close() error {
-	close(g.stopCh)
 	return nil
 }

@@ -2,6 +2,8 @@
 package stats
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,7 +40,7 @@ type Collector struct {
 	// Counters
 	totalRequests atomic.Int64
 	totalErrors   atomic.Int64
-	startTime     time.Time
+	startTime     atomic.Int64 // Unix nanoseconds
 
 	// Per-status counters
 	statusCounts sync.Map // map[int]*atomic.Int64
@@ -100,11 +102,11 @@ func NewCollector(cfg Config) *Collector {
 	c := &Collector{
 		ringBuffer:     make([]RequestRecord, bufferSize),
 		ringSize:       bufferSize,
-		startTime:      time.Now(),
 		latencyBuckets: make([]int64, 6),
 		samplingRate:   samplingRate,
 	}
 
+	c.startTime.Store(time.Now().UnixNano())
 	c.enabled.Store(cfg.Enabled)
 
 	return c
@@ -202,7 +204,7 @@ type Summary struct {
 
 // GetSummary returns the current statistics summary.
 func (c *Collector) GetSummary() Summary {
-	uptime := time.Since(c.startTime).Seconds()
+	uptime := time.Since(time.Unix(0, c.startTime.Load())).Seconds()
 	total := c.totalRequests.Load()
 	errors := c.totalErrors.Load()
 
@@ -265,14 +267,9 @@ func (c *Collector) GetSummary() Summary {
 		return true
 	})
 
-	// Sort by hits (simple bubble sort for small lists)
-	for i := 0; i < len(topRules); i++ {
-		for j := i + 1; j < len(topRules); j++ {
-			if topRules[j].Hits > topRules[i].Hits {
-				topRules[i], topRules[j] = topRules[j], topRules[i]
-			}
-		}
-	}
+	slices.SortFunc(topRules, func(a, b RuleStats) int {
+		return cmp.Or(cmp.Compare(b.Hits, a.Hits), cmp.Compare(a.ID, b.ID))
+	})
 
 	// Limit to top 10
 	if len(topRules) > 10 {
@@ -364,14 +361,14 @@ func (c *Collector) IsEnabled() bool {
 	return c.enabled.Load()
 }
 
-// Reset clears all statistics.
+// Reset clears all statistics. It is safe to call while requests are recorded.
 func (c *Collector) Reset() {
 	c.totalRequests.Store(0)
 	c.totalErrors.Store(0)
-	c.startTime = time.Now()
+	c.startTime.Store(time.Now().UnixNano())
 
-	c.statusCounts = sync.Map{}
-	c.ruleStats = sync.Map{}
+	c.statusCounts.Clear()
+	c.ruleStats.Clear()
 
 	c.latencyMu.Lock()
 	c.latencyBuckets = make([]int64, 6)
@@ -382,3 +379,6 @@ func (c *Collector) Reset() {
 	c.ringHead = 0
 	c.ringMu.Unlock()
 }
+
+// Forget drops the statistics of a rule that no longer exists.
+func (c *Collector) Forget(ruleID string) { c.ruleStats.Delete(ruleID) }

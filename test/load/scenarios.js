@@ -69,104 +69,120 @@ const notFoundPaths = [
 ];
 
 // Scenario configurations
-export const options = {
-  scenarios: {
-    // Quick smoke test
-    smoke: {
-      executor: 'constant-vus',
-      vus: 1,
-      duration: '10s',
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
-
-    // Sustained load test
-    load: {
-      executor: 'ramping-vus',
-      startVUs: 0,
-      stages: [
-        { duration: '30s', target: 50 },   // Ramp up
-        { duration: '2m', target: 50 },    // Steady state
-        { duration: '30s', target: 0 },    // Ramp down
-      ],
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
-
-    // Stress test - find breaking point
-    stress: {
-      executor: 'ramping-vus',
-      startVUs: 0,
-      stages: [
-        { duration: '1m', target: 100 },
-        { duration: '1m', target: 200 },
-        { duration: '1m', target: 300 },
-        { duration: '1m', target: 400 },
-        { duration: '2m', target: 500 },
-        { duration: '1m', target: 0 },
-      ],
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
-
-    // Spike test
-    spike: {
-      executor: 'ramping-vus',
-      startVUs: 0,
-      stages: [
-        { duration: '10s', target: 10 },   // Normal load
-        { duration: '5s', target: 500 },   // Spike!
-        { duration: '30s', target: 500 },  // Stay at spike
-        { duration: '10s', target: 10 },   // Recovery
-        { duration: '30s', target: 10 },   // Steady
-      ],
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
-
-    // Soak test - long duration
-    soak: {
-      executor: 'constant-vus',
-      vus: 50,
-      duration: '10m',
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
-
-    // Exact match only (best case)
-    exact_only: {
-      executor: 'constant-rate',
-      rate: 1000,
-      timeUnit: '1s',
-      duration: '1m',
-      preAllocatedVUs: 50,
-      exec: 'exactMatchOnly',
-      startTime: '0s',
-    },
-
-    // Regex match only (worst case)
-    regex_only: {
-      executor: 'constant-rate',
-      rate: 1000,
-      timeUnit: '1s',
-      duration: '1m',
-      preAllocatedVUs: 50,
-      exec: 'regexMatchOnly',
-      startTime: '0s',
-    },
-
-    // Max throughput test
-    max_throughput: {
-      executor: 'constant-rate',
-      rate: 10000,
-      timeUnit: '1s',
-      duration: '1m',
-      preAllocatedVUs: 200,
-      maxVUs: 500,
-      exec: 'mixedWorkload',
-      startTime: '0s',
-    },
+const scenarios = {
+  // Quick smoke test
+  smoke: {
+    executor: 'constant-vus',
+    vus: 1,
+    duration: '10s',
+    exec: 'mixedWorkload',
+    startTime: '0s',
   },
+
+  // Sustained load test
+  load: {
+    executor: 'ramping-vus',
+    startVUs: 0,
+    stages: [
+      { duration: '30s', target: 50 },   // Ramp up
+      { duration: '2m', target: 50 },    // Steady state
+      { duration: '30s', target: 0 },    // Ramp down
+    ],
+    exec: 'mixedWorkload',
+    startTime: '0s',
+  },
+
+  // Stress test - find breaking point
+  stress: {
+    executor: 'ramping-vus',
+    startVUs: 0,
+    stages: [
+      { duration: '1m', target: 100 },
+      { duration: '1m', target: 200 },
+      { duration: '1m', target: 300 },
+      { duration: '1m', target: 400 },
+      { duration: '2m', target: 500 },
+      { duration: '1m', target: 0 },
+    ],
+    exec: 'mixedWorkload',
+    startTime: '0s',
+  },
+
+  // Spike test
+  spike: {
+    executor: 'ramping-vus',
+    startVUs: 0,
+    stages: [
+      { duration: '10s', target: 10 },   // Normal load
+      { duration: '5s', target: 500 },   // Spike!
+      { duration: '30s', target: 500 },  // Stay at spike
+      { duration: '10s', target: 10 },   // Recovery
+      { duration: '30s', target: 10 },   // Steady
+    ],
+    exec: 'mixedWorkload',
+    startTime: '0s',
+  },
+
+  // Soak test - long duration
+  soak: {
+    executor: 'constant-vus',
+    vus: 50,
+    duration: '10m',
+    exec: 'mixedWorkload',
+    startTime: '0s',
+  },
+
+  // Exact match only (best case)
+  exact_only: {
+    executor: 'constant-arrival-rate',
+    rate: 1000,
+    timeUnit: '1s',
+    duration: '1m',
+    preAllocatedVUs: 50,
+    exec: 'exactMatchOnly',
+    startTime: '0s',
+  },
+
+  // Regex match only (worst case)
+  regex_only: {
+    executor: 'constant-arrival-rate',
+    rate: 1000,
+    timeUnit: '1s',
+    duration: '1m',
+    preAllocatedVUs: 50,
+    exec: 'regexMatchOnly',
+    startTime: '0s',
+  },
+
+  // Max throughput test
+  max_throughput: {
+    executor: 'constant-arrival-rate',
+    rate: 10000,
+    timeUnit: '1s',
+    duration: '1m',
+    preAllocatedVUs: 200,
+    maxVUs: 500,
+    exec: 'mixedWorkload',
+    startTime: '0s',
+  },
+  // One of each kind of request at a time; the default
+  mixed: {
+    executor: 'constant-vus',
+    vus: 10,
+    duration: '30s',
+    exec: 'mixedWorkload',
+  },
+};
+
+if (!scenarios[SCENARIO]) {
+  throw new Error(`Unknown SCENARIO ${SCENARIO}; use one of ${Object.keys(scenarios)}`);
+}
+
+// Rules may answer with 403 or 404, which is not a failure
+http.setResponseCallback(http.expectedStatuses({ min: 200, max: 499 }));
+
+export const options = {
+  scenarios: { [SCENARIO]: scenarios[SCENARIO] },
 
   thresholds: {
     http_req_duration: ['p(95)<100', 'p(99)<500'],  // 95% < 100ms, 99% < 500ms
@@ -181,9 +197,8 @@ export function setup() {
   console.log(`Target: ${BASE_URL}`);
 
   // Verify server is up
-  const res = http.get(`${BASE_URL.replace(':8080', ':8081')}/health`);
-  if (res.status !== 200) {
-    throw new Error(`Server health check failed: ${res.status}`);
+  if (http.get(`${BASE_URL}/.env`, { redirects: 0 }).status !== 403) {
+    throw new Error(`${BASE_URL} does not run with test/config/benchmark.yaml`);
   }
 
   return { scenario: SCENARIO };
@@ -243,7 +258,8 @@ export function mixedWorkload() {
   } else if (rand < 0.95) {
     makeRequest(randomChoice(globPaths));
   } else {
-    makeRequest(randomChoice(blockPaths), 404);
+    const path = randomChoice(blockPaths);
+    makeRequest(path, path === '/.env' ? 403 : 404);
   }
 
   sleep(0.01); // Small sleep to prevent overwhelming

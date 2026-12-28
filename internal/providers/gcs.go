@@ -5,7 +5,6 @@ package providers
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"sync"
 	"time"
@@ -55,50 +54,23 @@ type GCSSource struct {
 	lastGeneration int64 // GCS object generation for change detection
 	mu             sync.RWMutex
 	stopCh         chan struct{}
+	closeOnce      sync.Once
 	options        SourceOptions
 }
 
 // NewGCSSourceFromMap creates a new GCS source from a config map.
 func NewGCSSourceFromMap(cfg map[string]interface{}) (Source, error) {
-	bucket, ok := cfg["bucket"].(string)
-	if !ok || bucket == "" {
-		return nil, fmt.Errorf("gcs source requires 'bucket'")
+	c := GCSSourceConfig{}
+	if err := decodeConfig("gcs", cfg, &c); err != nil {
+		return nil, err
 	}
-
-	object, ok := cfg["object"].(string)
-	if !ok || object == "" {
-		return nil, fmt.Errorf("gcs source requires 'object'")
+	if err := required("gcs", "bucket", c.Bucket); err != nil {
+		return nil, err
 	}
-
-	sourceCfg := GCSSourceConfig{
-		Bucket:       bucket,
-		Object:       object,
-		PollInterval: 5 * time.Minute,
+	if err := required("gcs", "object", c.Object); err != nil {
+		return nil, err
 	}
-
-	if project, ok := cfg["project"].(string); ok {
-		sourceCfg.Project = project
-	}
-
-	if credsFile, ok := cfg["credentials_file"].(string); ok {
-		sourceCfg.CredentialsFile = credsFile
-	}
-
-	if credsJSON, ok := cfg["credentials_json"].(string); ok {
-		sourceCfg.CredentialsJSON = credsJSON
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	if endpoint, ok := cfg["endpoint"].(string); ok {
-		sourceCfg.Endpoint = endpoint
-	}
-
-	return NewGCSSource(context.Background(), sourceCfg)
+	return NewGCSSource(context.Background(), c)
 }
 
 // NewGCSSource creates a new Google Cloud Storage configuration source.
@@ -132,7 +104,7 @@ func NewGCSSource(ctx context.Context, cfg GCSSourceConfig) (*GCSSource, error) 
 
 	client, err := storage.NewClient(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("creating GCS client: %w", err)
+		return nil, fmt.Errorf("creating GCS client: %w", clean(err))
 	}
 
 	return &GCSSource{
@@ -174,19 +146,19 @@ func (g *GCSSource) download(ctx context.Context) ([]byte, int64, error) {
 
 	reader, err := obj.NewReader(ctx)
 	if err != nil {
-		return nil, 0, fmt.Errorf("opening object: %w", err)
+		return nil, 0, fmt.Errorf("opening object: %w", clean(err))
 	}
 	defer reader.Close()
 
-	data, err := io.ReadAll(reader)
+	data, err := readLimited(reader)
 	if err != nil {
-		return nil, 0, fmt.Errorf("reading object: %w", err)
+		return nil, 0, fmt.Errorf("reading object: %w", clean(err))
 	}
 
 	// Get object attributes for generation
 	attrs, err := obj.Attrs(ctx)
 	if err != nil {
-		return nil, 0, fmt.Errorf("getting object attributes: %w", err)
+		return nil, 0, fmt.Errorf("getting object attributes: %w", clean(err))
 	}
 
 	log.Debug().
@@ -216,9 +188,9 @@ func (g *GCSSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 			case <-g.stopCh:
 				return
 			case <-ticker.C:
-				changed, err := g.hasChanged(ctx)
+				changed, err := bounded(ctx, g.hasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking GCS for changes")
+					log.Error().Err(clean(err)).Msg("Error checking GCS for changes")
 					continue
 				}
 
@@ -226,9 +198,9 @@ func (g *GCSSource) Watch(ctx context.Context) (<-chan *config.Config, error) {
 					continue
 				}
 
-				cfg, err := g.Fetch(ctx)
+				cfg, err := bounded(ctx, g.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from GCS")
+					log.Error().Err(clean(err)).Msg("Error fetching config from GCS")
 					continue
 				}
 
@@ -257,7 +229,7 @@ func (g *GCSSource) hasChanged(ctx context.Context) (bool, error) {
 	// Get object attributes without downloading content
 	attrs, err := g.client.Bucket(g.cfg.Bucket).Object(g.cfg.Object).Attrs(ctx)
 	if err != nil {
-		return false, fmt.Errorf("getting object attributes: %w", err)
+		return false, fmt.Errorf("getting object attributes: %w", clean(err))
 	}
 
 	changed := attrs.Generation != lastGeneration
@@ -283,13 +255,13 @@ func (g *GCSSource) SupportsWatch() bool {
 func (g *GCSSource) Validate(ctx context.Context) error {
 	_, err := g.client.Bucket(g.cfg.Bucket).Object(g.cfg.Object).Attrs(ctx)
 	if err != nil {
-		return fmt.Errorf("validating GCS access: %w", err)
+		return fmt.Errorf("validating GCS access: %w", clean(err))
 	}
 	return nil
 }
 
 // Close releases any resources.
 func (g *GCSSource) Close() error {
-	close(g.stopCh)
+	g.closeOnce.Do(func() { close(g.stopCh) })
 	return g.client.Close()
 }

@@ -18,7 +18,8 @@ Matches a specific path exactly.
 
 ## Prefix Match
 
-Matches any path starting with the prefix. Use `preserve_path` to carry over the suffix.
+Matches the path and everything below it. `/old` matches `/old` and `/old/x`, but not
+`/older`. Use `preserve_path` to carry over the rest of the path.
 
 ```yaml
 # /blog/hello-world -> https://blog.example.com/hello-world
@@ -34,7 +35,12 @@ Matches any path starting with the prefix. Use `preserve_path` to carry over the
 
 ## Regex Match
 
-Full regex support with capture groups (`$1`, `$2`, etc.).
+[Go regular expressions](https://pkg.go.dev/regexp/syntax) with capture groups:
+`$1`, `${1}`, or `${name}` for `(?P<name>...)`. Write `$$` for a dollar sign.
+
+The pattern may match anywhere in the path, so begin it with `^`, and end it with `$`
+to match the whole path. Referring to a group that the pattern does not have is an
+error.
 
 ```yaml
 # /product/12345 -> https://shop.example.com/item/12345
@@ -62,8 +68,8 @@ User-friendly wildcard patterns.
 
 | Pattern | Matches |
 |---------|---------|
-| `*` | Single path segment |
-| `**` | Any depth (zero or more segments) |
+| `*` | Any characters within one path segment |
+| `**` | Any characters, across segments |
 | `?` | Single character |
 
 ```yaml
@@ -85,6 +91,19 @@ User-friendly wildcard patterns.
     to: https://new.example.com/
     preserve_path: true
 ```
+
+---
+
+## Destinations
+
+Input from the request can fill in the path, query and fragment of a destination,
+but never its scheme or host, which must be fixed in the rule. A request whose
+result would leave the configured path, for example with `..`, gets a 400.
+
+A destination without a host, such as `/new`, is sent as it is. Browsers resolve it
+against the address they requested.
+
+With `preserve_query`, the request's query is added to the one in the destination.
 
 ---
 
@@ -235,7 +254,8 @@ rules:
 
 ## Environment Variables
 
-Use `${VAR}` or `${VAR:-default}` syntax in any string value.
+Local files can use `${VAR}` or `${VAR:-default}` in any value. Rules from remote
+sources cannot; see [CONFIGURATION.md](CONFIGURATION.md).
 
 ```yaml
 - id: api-gateway
@@ -251,12 +271,13 @@ Use `${VAR}` or `${VAR:-default}` syntax in any string value.
 
 ## Priority and Ordering
 
-Rules are evaluated in this order:
+If several rules match, the first difference in this list decides:
 
-1. **Priority field** (higher numbers first)
-2. **Match type specificity**: exact > prefix > regex > glob
-3. **Path length** (longer paths first for prefix matches)
-4. **Config file order** (for same priority)
+1. **Priority**: the higher number wins, whatever the match type. The default is 0
+2. **Match type**: exact, then prefix, regex, glob
+3. **Host**: a rule with `host` before one without
+4. **Length**: the longer prefix
+5. **Order** in the configuration
 
 ```yaml
 # Fallback rule - negative priority ensures it's evaluated last
@@ -274,7 +295,9 @@ Rules are evaluated in this order:
 
 ## Multi-File Configuration
 
-Split rules across multiple YAML files for team organization. Files are loaded alphabetically and merged.
+Split rules across multiple YAML files. Files, including those in subdirectories, are
+loaded alphabetically and merged. Each section other than `rules` may be in one file
+only, and rule IDs must be unique.
 
 ```
 config/
@@ -286,7 +309,7 @@ config/
 
 ```bash
 # Load entire directory
-./redirector --config ./config/
+./redirector -config ./config/
 ```
 
 ---
@@ -309,8 +332,8 @@ rules:
   - /temp-promo -> https://shop.example.com/sale [302]
 
   # With options
-  - /blog/* -> https://blog.example.com/ [301, preserve_path]
-  - /api/v1/* -> https://api.com/v2/ [307, preserve_path, preserve_query]
+  - /blog/ -> https://blog.example.com/ [301, preserve_path]
+  - /api/v1/ -> https://api.example.com/v2/ [307, preserve_path, preserve_query]
 
   # Host-based
   - old.example.com:/ -> https://new.example.com/ [preserve_path]
@@ -334,8 +357,9 @@ rules:
 |---------|------|
 | `/exact/path` | exact |
 | `/prefix/` (trailing /) | prefix |
+| `/` with `preserve_path` | prefix: the whole host |
 | `/glob/*` or `/**` | glob |
-| `^/regex/` | regex |
+| `^/regex/`, or with a `(` | regex |
 
 ### CSV Format
 
@@ -343,12 +367,13 @@ For bulk imports from spreadsheets or scripts:
 
 ```csv
 # rules.csv - comments start with #
-/old,https://new.com
-/blog/*,https://blog.com/,301,preserve_path
-/api/v1/*,https://api.com/v2/,307,preserve_path,preserve_query
+/old,https://new.example.com
+/blog/,https://blog.example.com/,301,preserve_path
+/api/v1/,https://api.example.com/v2/,307,preserve_path,preserve_query
 ```
 
-Format: `origin,destination[,status][,options...]`
+Format: `origin,destination[,status][,options...]`. The default status is 301. Values
+cannot contain commas.
 
 ### Include External Files
 
@@ -368,4 +393,7 @@ rules_include:
   - rules/api-redirects.yaml # API team YAML rules
 ```
 
-**Use case:** Each team maintains their own rules file, included into the main config.
+Paths are relative to the file and cannot lead out of its directory. An included YAML
+file may only contain `rules`. Changes in included files are picked up like others.
+
+[examples/shortform](../examples/shortform) is a complete example.

@@ -4,7 +4,6 @@ package providers
 import (
 	"context"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
@@ -24,45 +23,17 @@ func init() {
 
 // NewS3SourceFromMap creates a new S3 source from a configuration map.
 func NewS3SourceFromMap(cfg map[string]interface{}) (Source, error) {
-	bucket, ok := cfg["bucket"].(string)
-	if !ok || bucket == "" {
-		return nil, fmt.Errorf("s3 source requires 'bucket'")
-	}
-
-	key, ok := cfg["key"].(string)
-	if !ok || key == "" {
-		return nil, fmt.Errorf("s3 source requires 'key'")
-	}
-
-	sourceCfg := S3SourceConfig{
-		Bucket:       bucket,
-		Key:          key,
-		PollInterval: 5 * time.Minute,
-	}
-
-	if region, ok := cfg["region"].(string); ok {
-		sourceCfg.Region = region
-	}
-
-	if roleARN, ok := cfg["role_arn"].(string); ok {
-		sourceCfg.RoleARN = roleARN
-	}
-
-	if endpoint, ok := cfg["endpoint"].(string); ok {
-		sourceCfg.Endpoint = endpoint
-	}
-
-	if interval, ok := cfg["poll_interval"].(string); ok {
-		if d, err := time.ParseDuration(interval); err == nil {
-			sourceCfg.PollInterval = d
-		}
-	}
-
-	source, err := NewS3Source(context.Background(), sourceCfg)
-	if err != nil {
+	c := S3SourceConfig{}
+	if err := decodeConfig("s3", cfg, &c); err != nil {
 		return nil, err
 	}
-	return source, nil
+	if err := required("s3", "bucket", c.Bucket); err != nil {
+		return nil, err
+	}
+	if err := required("s3", "key", c.Key); err != nil {
+		return nil, err
+	}
+	return NewS3Source(context.Background(), c)
 }
 
 // S3SourceConfig configures the S3 source.
@@ -115,7 +86,7 @@ func NewS3Source(ctx context.Context, cfg S3SourceConfig) (*S3Source, error) {
 
 	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS config: %w", err)
+		return nil, fmt.Errorf("loading AWS config: %w", clean(err))
 	}
 
 	// Create S3 client options
@@ -194,13 +165,13 @@ func (s *S3Source) download(ctx context.Context) ([]byte, string, error) {
 
 	result, err := s.client.GetObject(ctx, input)
 	if err != nil {
-		return nil, "", fmt.Errorf("getting object from S3: %w", err)
+		return nil, "", fmt.Errorf("getting object from S3: %w", clean(err))
 	}
 	defer result.Body.Close()
 
-	data, err := io.ReadAll(result.Body)
+	data, err := readLimited(result.Body)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading S3 object: %w", err)
+		return nil, "", fmt.Errorf("reading S3 object: %w", clean(err))
 	}
 
 	etag := ""
@@ -237,7 +208,7 @@ func (s *S3Source) HasChanged(ctx context.Context) (bool, error) {
 
 	result, err := s.client.HeadObject(ctx, input)
 	if err != nil {
-		return false, fmt.Errorf("head object: %w", err)
+		return false, fmt.Errorf("head object: %w", clean(err))
 	}
 
 	currentETag := ""
@@ -274,9 +245,9 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				changed, err := s.HasChanged(ctx)
+				changed, err := bounded(ctx, s.HasChanged)
 				if err != nil {
-					log.Error().Err(err).Msg("Error checking S3 for changes")
+					log.Error().Err(clean(err)).Msg("Error checking S3 for changes")
 					continue
 				}
 
@@ -284,9 +255,9 @@ func (s *S3Source) Watch(ctx context.Context) (<-chan *config.Config, error) {
 					continue
 				}
 
-				cfg, err := s.Fetch(ctx)
+				cfg, err := bounded(ctx, s.Fetch)
 				if err != nil {
-					log.Error().Err(err).Msg("Error fetching config from S3")
+					log.Error().Err(clean(err)).Msg("Error fetching config from S3")
 					continue
 				}
 
@@ -311,7 +282,7 @@ func (s *S3Source) Validate(ctx context.Context) error {
 
 	_, err := s.client.HeadObject(ctx, input)
 	if err != nil {
-		return fmt.Errorf("validating S3 access: %w", err)
+		return fmt.Errorf("validating S3 access: %w", clean(err))
 	}
 
 	return nil
